@@ -105,6 +105,12 @@ public final class ModrinthRemoteAddonRepository implements RemoteAddonRepositor
 
     private static final Semaphore SEMAPHORE = new Semaphore(16);
 
+    /// Maximum hashes sent to `POST /v2/version_files` per request.
+    ///
+    /// Modrinth does not document a per-request cap for this route; 1000 hashes keeps the request
+    /// body well under any practical limit while still collapsing hundreds of round trips into one.
+    private static final int BATCH_LOOKUP_LIMIT = 1000;
+
     private static final String PREFIX = "https://api.modrinth.com";
 
     private static final String BASE = "https://modrinth.com";
@@ -228,6 +234,56 @@ public final class ModrinthRemoteAddonRepository implements RemoteAddonRepositor
         } finally {
             SEMAPHORE.release();
         }
+    }
+
+    /// Resolves many local files at once from their pre-computed SHA-1 values.
+    ///
+    /// Uses `POST /v2/version_files`, which accepts a list of hashes. Callers that already hold a
+    /// batch of files should prefer this over [#getRemoteVersionByLocalFile(Path)]: each per-file
+    /// call is a separate round trip, so exporting a few hundred mods costs hundreds of requests.
+    ///
+    /// The request is split into batches of [#BATCH_LOOKUP_LIMIT] hashes. Hashes that Modrinth does
+    /// not know are simply absent from the returned map; a batch that fails is logged and skipped
+    /// so one bad request cannot abort the whole export.
+    ///
+    /// @param sha1Hashes lowercase hexadecimal SHA-1 hashes of the files
+    /// @return a map from hash to the matching version, containing only the hashes Modrinth knows
+    /// @throws IOException never for unknown hashes; only fatal local failures propagate
+    public Map<String, RemoteAddon.Version> getRemoteVersionsByLocalFileHashes(Collection<String> sha1Hashes) throws IOException {
+        Map<String, RemoteAddon.Version> result = new HashMap<>();
+        List<String> remaining = new ArrayList<>(sha1Hashes);
+        if (remaining.isEmpty())
+            return result;
+
+        for (int start = 0; start < remaining.size(); start += BATCH_LOOKUP_LIMIT) {
+            List<String> batch = remaining.subList(start, Math.min(start + BATCH_LOOKUP_LIMIT, remaining.size()));
+
+            Map<String, ProjectVersion> response;
+            SEMAPHORE.acquireUninterruptibly();
+            try {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("hashes", batch);
+                payload.put("algorithm", "sha1");
+
+                response = HttpRequest.POST(PREFIX + "/v2/version_files")
+                        .json(payload)
+                        .getJson(new TypeToken<Map<String, ProjectVersion>>() {
+                        });
+            } catch (IOException | RuntimeException e) {
+                LOG.warning("Failed to resolve " + batch.size() + " Modrinth hashes", e);
+                continue;
+            } finally {
+                SEMAPHORE.release();
+            }
+
+            if (response == null)
+                continue;
+            for (Map.Entry<String, ProjectVersion> entry : response.entrySet()) {
+                entry.getValue().toVersion().ifPresent(version -> result.put(entry.getKey(), version));
+            }
+        }
+
+        return result;
     }
 
     @Override

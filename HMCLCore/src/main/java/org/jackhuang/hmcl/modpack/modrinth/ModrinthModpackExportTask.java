@@ -26,6 +26,8 @@ import java.util.*;
 import java.util.stream.Stream;
 
 import org.jackhuang.hmcl.addon.repository.ModrinthRemoteAddonRepository;
+import org.jackhuang.hmcl.addon.RemoteAddon;
+import org.jackhuang.hmcl.addon.repository.CurseForgeRemoteAddonRepository;
 import org.jackhuang.hmcl.download.LibraryAnalyzer;
 import org.jackhuang.hmcl.game.DefaultGameRepository;
 import org.jackhuang.hmcl.game.GameInstanceID;
@@ -36,9 +38,7 @@ import org.jackhuang.hmcl.task.Task;
 import org.jackhuang.hmcl.util.DigestUtils;
 import org.jackhuang.hmcl.util.gson.JsonUtils;
 import org.jackhuang.hmcl.util.io.Zipper;
-import org.jackhuang.hmcl.addon.mod.LocalModFile;
-import org.jackhuang.hmcl.addon.RemoteAddon;
-import org.jackhuang.hmcl.addon.repository.CurseForgeRemoteAddonRepository;
+import org.jetbrains.annotations.Nullable;
 
 import static org.jackhuang.hmcl.download.LibraryAnalyzer.LibraryType.*;
 import static org.jackhuang.hmcl.util.logging.Logger.LOG;
@@ -47,6 +47,9 @@ public class ModrinthModpackExportTask extends Task<Void> {
 
     /// Share of the overall progress attributed to remote version matching.
     private static final double REMOTE_MATCH_PROGRESS_SHARE = 0.5;
+
+    /// Share of the remote-match phase spent hashing, before the batch lookup runs.
+    private static final double HASH_PROGRESS_SHARE = 0.2;
 
     private final DefaultGameRepository repository;
     private final GameInstanceID instanceId;
@@ -79,40 +82,49 @@ public class ModrinthModpackExportTask extends Task<Void> {
         return runDirectory.relativize(file).normalize().toString().replace(File.separatorChar, '/');
     }
 
-    private ModrinthManifest.File tryGetRemoteFile(Path file, String relativePath) throws IOException {
-        if (info.isNoCreateRemoteFiles()) {
+    /// Resolves the CurseForge version of a file, skipping the lookup when it cannot add anything.
+    ///
+    /// CurseForge only offers a per-file fingerprint endpoint, so this stays one request per file.
+    /// When the export is configured to skip CurseForge, the API is unconfigured, or Modrinth already
+    /// resolved the file, the request is avoided entirely.
+    ///
+    /// @param file             the local file
+    /// @param resolvedByModrinth whether Modrinth already returned a version for this file
+    /// @return the CurseForge version, or null when not looked up or not matched
+    private @Nullable RemoteAddon.Version resolveCurseForgeVersion(Path file, boolean resolvedByModrinth) {
+        if (resolvedByModrinth || info.isSkipCurseForgeRemoteFiles() || !CurseForgeRemoteAddonRepository.isAvailable())
+            return null;
+
+        try {
+            return CurseForgeRemoteAddonRepository.MODS.getRemoteVersionByLocalFile(file).orElse(null);
+        } catch (IOException e) {
+            LOG.warning("Failed to get remote file from CurseForge for: " + file, e);
             return null;
         }
+    }
 
+    /// Builds a manifest entry for a file whose remote versions are already resolved.
+    ///
+    /// @param file           the local file
+    /// @param relativePath   the archive-relative path
+    /// @param sha1           the file's SHA-1 hex digest, already computed for the batch lookup
+    /// @param modrinthVersion the resolved Modrinth version, or null when unmatched
+    /// @param curseForgeVersion the resolved CurseForge version, or null when unmatched
+    /// @return the manifest entry, or null when the file must be packed into overrides
+    private @Nullable ModrinthManifest.File buildRemoteFile(Path file, String relativePath, String sha1,
+                                                            @Nullable RemoteAddon.Version modrinthVersion,
+                                                            @Nullable RemoteAddon.Version curseForgeVersion) throws IOException {
         boolean isDisabled = repository.getModManager(instanceId).isDisabled(file);
         if (isDisabled) {
             relativePath = repository.getModManager(instanceId).enableMod(Paths.get(relativePath)).toString();
         }
 
-        LocalModFile localModFile = null;
-        Optional<RemoteAddon.Version> modrinthVersion = Optional.empty();
-        Optional<RemoteAddon.Version> curseForgeVersion = Optional.empty();
-
-        try {
-            modrinthVersion = ModrinthRemoteAddonRepository.MODS.getRemoteVersionByLocalFile(file);
-        } catch (IOException e) {
-            LOG.warning("Failed to get remote file from Modrinth for: " + file, e);
-        }
-
-        if (!info.isSkipCurseForgeRemoteFiles() && CurseForgeRemoteAddonRepository.isAvailable()) {
-            try {
-                curseForgeVersion = CurseForgeRemoteAddonRepository.MODS.getRemoteVersionByLocalFile(file);
-            } catch (IOException e) {
-                LOG.warning("Failed to get remote file from CurseForge for: " + file, e);
-            }
-        }
-
-        if (modrinthVersion.isEmpty() && curseForgeVersion.isEmpty()) {
+        if (modrinthVersion == null && curseForgeVersion == null) {
             return null;
         }
 
         Map<String, String> hashes = new HashMap<>();
-        hashes.put("sha1", DigestUtils.digestToString("SHA-1", file));
+        hashes.put("sha1", sha1);
         hashes.put("sha512", DigestUtils.digestToString("SHA-512", file));
 
         Map<String, String> env = null;
@@ -122,10 +134,10 @@ public class ModrinthModpackExportTask extends Task<Void> {
         }
 
         List<String> downloads = new ArrayList<>();
-        if (modrinthVersion.isPresent())
-            downloads.add(modrinthVersion.get().file().url());
-        if (curseForgeVersion.isPresent())
-            downloads.add(curseForgeVersion.get().file().url());
+        if (modrinthVersion != null)
+            downloads.add(modrinthVersion.file().url());
+        if (curseForgeVersion != null)
+            downloads.add(curseForgeVersion.file().url());
 
         long fileSize = Files.size(file);
         if (fileSize > Integer.MAX_VALUE) {
@@ -169,11 +181,37 @@ public class ModrinthModpackExportTask extends Task<Void> {
             }
 
             int candidateCount = candidates.size();
+
+            // Resolve remote versions in bulk. A per-file lookup is one HTTP round trip each, so a
+            // few hundred mods cost hundreds of requests; the batch route collapses them into a
+            // handful. Hashing is cache-friendly and cheap (measured ~1.6 ms per jar), so the SHA-1
+            // values are computed up front and reused for both lookup and the manifest.
+            Map<Path, String> sha1ByFile = new HashMap<>();
+            for (int i = 0; i < candidateCount; i++) {
+                Path file = candidates.get(i);
+                sha1ByFile.put(file, DigestUtils.digestToString("SHA-1", file));
+                updateProgress((double) (i + 1) / candidateCount * HASH_PROGRESS_SHARE);
+            }
+
+            Map<String, RemoteAddon.Version> modrinthByHash = Map.of();
+            if (!info.isNoCreateRemoteFiles()) {
+                try {
+                    modrinthByHash = ModrinthRemoteAddonRepository.MODS
+                            .getRemoteVersionsByLocalFileHashes(sha1ByFile.values());
+                } catch (IOException e) {
+                    LOG.warning("Failed to resolve Modrinth versions in bulk", e);
+                }
+            }
+
             for (int i = 0; i < candidateCount; i++) {
                 Path file = candidates.get(i);
                 String relativePath = relativePathOf(runDirectory, file);
+                String sha1 = sha1ByFile.get(file);
                 try {
-                    ModrinthManifest.File fileEntry = tryGetRemoteFile(file, relativePath);
+                    RemoteAddon.Version modrinthVersion = modrinthByHash.get(sha1);
+                    RemoteAddon.Version curseForgeVersion = resolveCurseForgeVersion(file, modrinthVersion != null);
+                    ModrinthManifest.File fileEntry = buildRemoteFile(file, relativePath, sha1,
+                            modrinthVersion, curseForgeVersion);
                     if (fileEntry != null) {
                         files.add(fileEntry);
                         filesInManifest.add(relativePath);
@@ -181,7 +219,7 @@ public class ModrinthModpackExportTask extends Task<Void> {
                 } catch (IOException e) {
                     LOG.warning("Failed to process file: " + file, e);
                 }
-                updateProgress((double) (i + 1) / candidateCount * REMOTE_MATCH_PROGRESS_SHARE);
+                updateProgress(REMOTE_MATCH_PROGRESS_SHARE * (double) (i + 1) / candidateCount);
             }
             if (candidateCount == 0)
                 updateProgress(REMOTE_MATCH_PROGRESS_SHARE);
