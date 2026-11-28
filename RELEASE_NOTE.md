@@ -1,20 +1,15 @@
-## HMCL CE 26.8-yuanli-1
+## HMCL CE 26.8-yuanli-2
 
 本版本为圆理（Fodoth-jinzi89）独立分发的 HMCL CE 构建，固定使用自建版本号，不跟随上游发布节奏。
 
 ### 本版本改动
 
-- 新增仓库级 Agent 规则，适配 JavaFX 启动器（非模组）工程结构
-- 整合包导出性能优化（批次 A/B/C）：
-  - 压缩级别调整为 BEST_SPEED，已压缩文件走零压缩块
-  - 哈希缓冲区 1 KB → 32 KB，正则预编译，白名单改用 `Set`
-  - 新增 `Zipper.putDirectoryProgressed`，三个导出任务接上进度反馈
-  - CurseForge 指纹改为流式两遍扫描，不再整体进堆内存
-  - Modrinth 远程版本查询改为批量接口（实测 382 s → 5.57 s）
-  - 修复 Modrinth 导出进度条长时间停在 0% 的问题
-- 版本号固定为 `26.8-yuanli-1`，版本类型设为 `stable`
-- 关闭自动更新检查：不再请求上游 Release 端点，也不会提示更新
-- 移除预览更新弹窗及设置页中已失效的「提前预览」与「自动弹窗」开关
+**修复：无法登录微软账户**
+
+- 内置 Microsoft OAuth client ID。此前本地构建缺少 `MICROSOFT_AUTH_ID` 环境变量，导致 client ID 为空，微软令牌端点直接拒绝请求（`AADSTS900144: request body must contain client_id`），登录按钮被禁用。
+- 该 client ID 与官方 HMCL CE 26.8 Release 2 产物内嵌的一致。
+
+**说明**：添加微软账户时仍会显示「你正在使用非官方构建」的提示，这是准确的信息披露（本构建没有官方代码签名），不影响登录与使用。
 
 ### 校验
 

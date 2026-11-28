@@ -39,7 +39,9 @@ val versionRoot = System.getenv("VERSION_ROOT") ?: projectConfig.getProperty("ve
 val buildVersion = System.getenv("BUILD_VERSION")?.takeIf(String::isNotBlank)
 val defaultVersion = projectConfig.getProperty("defaultVersion")?.takeIf(String::isNotBlank)
 
-val microsoftAuthId = System.getenv("MICROSOFT_AUTH_ID") ?: ""
+val microsoftAuthId = System.getenv("MICROSOFT_AUTH_ID")?.takeIf(String::isNotBlank)
+    ?: projectConfig.getProperty("defaultMicrosoftAuthId")?.takeIf(String::isNotBlank)
+    ?: ""
 val curseForgeApiKey = System.getenv("CURSEFORGE_API_KEY") ?: ""
 
 val launcherExe = System.getenv("HMCL_LAUNCHER_EXE")
