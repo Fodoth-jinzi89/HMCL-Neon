@@ -18,12 +18,17 @@
 package org.jackhuang.hmcl.modpack;
 
 import org.jackhuang.hmcl.util.Lang;
+import org.jetbrains.annotations.NotNullByDefault;
 
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.regex.Pattern;
 
 /**
  * @author huangyuhui
  */
+@NotNullByDefault
 public interface ModAdviser {
 
     /**
@@ -75,6 +80,30 @@ public interface ModAdviser {
             "optionsshaders.txt",
             "mods/VoxelMods");
 
+    /// Prefix marking a blacklist entry as a regular expression instead of an exact name.
+    String REGEX_PREFIX = "regex:";
+
+    /// Memoized compiled forms of the `regex:` entries.
+    ///
+    /// `String#matches` recompiles its pattern on every invocation, and export and instance copy
+    /// test every file against the same few patterns. The key set comes from the constant lists
+    /// above plus per-export additions, so the cache stays small.
+    final class PatternCache {
+
+        private static final ConcurrentMap<String, Pattern> CACHE = new ConcurrentHashMap<>();
+
+        private PatternCache() {
+        }
+
+        /// Returns the shared compiled form of a regular expression.
+        ///
+        /// @param regex the regular expression source
+        /// @return the compiled pattern, reused across calls
+        public static Pattern of(String regex) {
+            return CACHE.computeIfAbsent(regex, Pattern::compile);
+        }
+    }
+
     static ModAdviser.ModSuggestion suggestMod(String fileName, boolean isDirectory) {
         if (match(MODPACK_BLACK_LIST, fileName, isDirectory))
             return ModAdviser.ModSuggestion.HIDDEN;
@@ -91,8 +120,8 @@ public interface ModAdviser {
                 if (fileName.startsWith(s + '/'))
                     return true;
             } else {
-                if (s.startsWith("regex:")) {
-                    if (fileName.matches(s.substring("regex:".length())))
+                if (s.startsWith(REGEX_PREFIX)) {
+                    if (PatternCache.of(s.substring(REGEX_PREFIX.length())).matcher(fileName).matches())
                         return true;
                 } else {
                     if (fileName.equals(s))

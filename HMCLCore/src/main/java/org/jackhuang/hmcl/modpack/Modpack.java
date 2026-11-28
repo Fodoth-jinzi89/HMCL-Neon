@@ -20,9 +20,11 @@ package org.jackhuang.hmcl.modpack;
 import org.jackhuang.hmcl.download.DefaultDependencyManager;
 import org.jackhuang.hmcl.game.GameInstanceID;
 import org.jackhuang.hmcl.task.Task;
+import org.jetbrains.annotations.Nullable;
 
 import java.nio.charset.Charset;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 
@@ -122,16 +124,22 @@ public abstract class Modpack {
 
     public abstract Task<?> getInstallTask(DefaultDependencyManager dependencyManager, Path zipFile, GameInstanceID instanceId, String iconUrl);
 
-    public static boolean acceptFile(String path, List<String> blackList, List<String> whiteList) {
+    /// Returns whether a relative path belongs in an exported or copied instance.
+    ///
+    /// The whitelist is consulted once per file, so callers that walk a large tree should pass a
+    /// `Set` (see `HashSet`) instead of the backing list; both are accepted.
+    ///
+    /// @param path      the relative path, using `/` separators
+    /// @param blackList exact names and `regex:` patterns to reject
+    /// @param whiteList allowed paths, or `null`/empty to reject nothing
+    /// @return `true` if the path should be included
+    public static boolean acceptFile(String path, List<String> blackList, @Nullable Collection<String> whiteList) {
         if (path.isEmpty())
             return true;
         if (ModAdviser.match(blackList, path, false))
             return false;
         if (whiteList == null || whiteList.isEmpty())
             return true;
-        for (String s : whiteList)
-            if (path.equals(s))
-                return true;
-        return false;
+        return whiteList.contains(path);
     }
 }

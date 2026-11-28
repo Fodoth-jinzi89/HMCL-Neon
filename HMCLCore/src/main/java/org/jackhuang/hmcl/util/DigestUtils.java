@@ -17,6 +17,8 @@
  */
 package org.jackhuang.hmcl.util;
 
+import org.jackhuang.hmcl.util.io.IOUtils;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -33,7 +35,7 @@ public final class DigestUtils {
     private DigestUtils() {
     }
 
-    private static final int STREAM_BUFFER_LENGTH = 1024;
+    private static final int STREAM_BUFFER_LENGTH = IOUtils.DEFAULT_BUFFER_SIZE;
 
     public static boolean isSha1Digest(String digest) {
         if (digest == null || digest.length() != 40) return false;
