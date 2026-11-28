@@ -31,9 +31,13 @@ val projectConfig = PropertiesUtils.load(rootProject.file("config/project.proper
 
 val isOfficial = GitHubActionUtils.IS_ON_OFFICIAL_REPO
 
-val versionType = System.getenv("VERSION_TYPE") ?: if (isOfficial) "nightly" else "unofficial"
+// This fork ships a fixed release identity instead of a nightly/preview build.
+// `stable` keeps every isNightly()/isDev() check false, so nothing treats the
+// build as a moving target.
+val versionType = System.getenv("VERSION_TYPE") ?: "stable"
 val versionRoot = System.getenv("VERSION_ROOT") ?: projectConfig.getProperty("versionRoot") ?: "3"
 val buildVersion = System.getenv("BUILD_VERSION")?.takeIf(String::isNotBlank)
+val defaultVersion = projectConfig.getProperty("defaultVersion")?.takeIf(String::isNotBlank)
 
 val microsoftAuthId = System.getenv("MICROSOFT_AUTH_ID") ?: ""
 val curseForgeApiKey = System.getenv("CURSEFORGE_API_KEY") ?: ""
@@ -44,6 +48,8 @@ val launcherExe = System.getenv("HMCL_LAUNCHER_EXE")
 
 if (buildVersion != null) {
     version = buildVersion
+} else if (defaultVersion != null) {
+    version = defaultVersion
 } else {
     val shortCommit = System.getenv("GITHUB_SHA")?.lowercase()?.substring(0, 7)
     version = if (shortCommit.isNullOrBlank()) {

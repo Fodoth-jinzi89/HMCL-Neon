@@ -64,7 +64,11 @@ public final class Metadata {
     public static final String GITHUB_RELEASES_API_URL =
             "https://api.github.com/repos/HMCL-Community/HMCL-CE/releases";
     /// Update endpoint, with an explicit system-property override for mirrors and testing.
-    public static final String HMCL_UPDATE_URL = System.getProperty("hmcl.update_source.override", GITHUB_RELEASES_API_URL);
+    ///
+    /// This fork is distributed independently: it does not track upstream releases, so the
+    /// endpoint is blank and `UpdateChecker` skips its network request entirely. The override is
+    /// kept so a build can still opt back in for testing.
+    public static final String HMCL_UPDATE_URL = System.getProperty("hmcl.update_source.override", "");
     /// Latest stable release page used when automatic installation fails.
     public static final String MANUAL_UPDATE_URL = DOWNLOAD_URL + "/latest";
 
