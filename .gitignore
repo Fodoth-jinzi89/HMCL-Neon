@@ -78,6 +78,7 @@ language-subtag-registry
 .omc/
 .superpowers/
 .worktrees/
+.commandcode/
 /.gradle-*/
 
 # Local launcher artifacts
