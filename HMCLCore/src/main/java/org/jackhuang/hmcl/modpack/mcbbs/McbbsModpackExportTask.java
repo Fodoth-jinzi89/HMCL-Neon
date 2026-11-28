@@ -39,12 +39,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.jackhuang.hmcl.download.LibraryAnalyzer.LibraryType.*;
 import static org.jackhuang.hmcl.util.logging.Logger.LOG;
 
 public class McbbsModpackExportTask extends Task<Void> {
+
+    /// Share of the overall progress attributed to packing files; the remainder covers manifest writing.
+    private static final double PACKING_PROGRESS_SHARE = 0.95;
+
     private final DefaultGameRepository repository;
     private final GameInstanceID instanceId;
     private final ModpackExportInfo info;
@@ -75,9 +81,10 @@ public class McbbsModpackExportTask extends Task<Void> {
         LOG.info("Compressing game files without some files in blacklist, including files or directories: usernamecache.json, asm, logs, backups, versions, assets, usercache.json, libraries, crash-reports, launcher_profiles.json, NVIDIA, TCNodeTracker");
         try (var zip = new Zipper(modpackFile)) {
             Path runDirectory = repository.getRunDirectory(instanceId);
+            Set<String> whitelist = new HashSet<>(info.getWhitelist());
             List<McbbsModpackManifest.File> files = new ArrayList<>();
-            zip.putDirectory(runDirectory, "overrides", path -> {
-                if (Modpack.acceptFile(path, blackList, info.getWhitelist())) {
+            zip.putDirectoryProgressed(runDirectory, "overrides", path -> {
+                if (Modpack.acceptFile(path, blackList, whitelist)) {
                     Path file = runDirectory.resolve(path);
                     if (Files.isRegularFile(file)) {
                         String relativePath = runDirectory.relativize(file).normalize().toString().replace(File.separatorChar, '/');
@@ -87,7 +94,7 @@ public class McbbsModpackExportTask extends Task<Void> {
                 } else {
                     return false;
                 }
-            });
+            }, progress -> updateProgress(progress * PACKING_PROGRESS_SHARE));
 
             String gameVersion = repository.getGameVersion(instanceId)
                     .orElseThrow(() -> new IOException("Cannot parse the version of " + instanceId));
@@ -133,6 +140,7 @@ public class McbbsModpackExportTask extends Task<Void> {
             // OptiFine and LiteLoader are not supported by CurseForge modpack.
             CurseManifest curseManifest = new CurseManifest(CurseManifest.MINECRAFT_MODPACK, 1, info.getName(), info.getVersion(), info.getAuthor(), "overrides", new CurseManifestMinecraft(gameVersion, modLoaders), Collections.emptyList());
             zip.putTextFile(JsonUtils.GSON.toJson(curseManifest), "manifest.json");
+            updateProgress(1.0);
         }
     }
 

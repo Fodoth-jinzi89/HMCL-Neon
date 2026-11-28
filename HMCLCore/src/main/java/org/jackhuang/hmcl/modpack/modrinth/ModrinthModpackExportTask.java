@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
+import java.util.stream.Stream;
 
 import org.jackhuang.hmcl.addon.repository.ModrinthRemoteAddonRepository;
 import org.jackhuang.hmcl.download.LibraryAnalyzer;
@@ -43,6 +44,10 @@ import static org.jackhuang.hmcl.download.LibraryAnalyzer.LibraryType.*;
 import static org.jackhuang.hmcl.util.logging.Logger.LOG;
 
 public class ModrinthModpackExportTask extends Task<Void> {
+
+    /// Share of the overall progress attributed to remote version matching.
+    private static final double REMOTE_MATCH_PROGRESS_SHARE = 0.5;
+
     private final DefaultGameRepository repository;
     private final GameInstanceID instanceId;
     private final ModpackExportInfo info;
@@ -134,20 +139,22 @@ public class ModrinthModpackExportTask extends Task<Void> {
         LOG.info("Compressing game files without some files in blacklist, including files or directories: usernamecache.json, asm, logs, backups, versions, assets, usercache.json, libraries, crash-reports, launcher_profiles.json, NVIDIA, TCNodeTracker");
         try (var zip = new Zipper(modpackFile)) {
             Path runDirectory = repository.getRunDirectory(instanceId);
+            Set<String> whitelist = new HashSet<>(info.getWhitelist());
             List<ModrinthManifest.File> files = new ArrayList<>();
             Set<String> filesInManifest = new HashSet<>();
 
             String[] resourceDirs = {"resourcepacks", "shaderpacks", "mods"};
             for (String dir : resourceDirs) {
                 Path dirPath = runDirectory.resolve(dir);
-                if (Files.exists(dirPath)) {
-                    Files.walk(dirPath)
-                            .filter(Files::isRegularFile)
+                if (!Files.exists(dirPath))
+                    continue;
+                try (Stream<Path> stream = Files.walk(dirPath)) {
+                    stream.filter(Files::isRegularFile)
                             .forEach(file -> {
                                 try {
                                     String relativePath = runDirectory.relativize(file).normalize().toString().replace(File.separatorChar, '/');
 
-                                    if (!info.getWhitelist().contains(relativePath)) {
+                                    if (!whitelist.contains(relativePath)) {
                                         return;
                                     }
 
@@ -162,14 +169,17 @@ public class ModrinthModpackExportTask extends Task<Void> {
                             });
                 }
             }
+            // Remote matching is the whole first phase; packing the overrides is the second.
+            updateProgress(REMOTE_MATCH_PROGRESS_SHARE);
 
-            zip.putDirectory(runDirectory, "client-overrides", path -> {
+            zip.putDirectoryProgressed(runDirectory, "client-overrides", path -> {
                 String relativePath = path.replace(File.separatorChar, '/');
                 if (filesInManifest.contains(relativePath)) {
                     return false;
                 }
-                return Modpack.acceptFile(path, blackList, info.getWhitelist());
-            });
+                return Modpack.acceptFile(path, blackList, whitelist);
+            }, progress -> updateProgress(REMOTE_MATCH_PROGRESS_SHARE
+                    + progress * (1.0 - REMOTE_MATCH_PROGRESS_SHARE)));
 
             String gameVersion = repository.getGameVersion(instanceId)
                     .orElseThrow(() -> new IOException("Cannot parse the version of " + instanceId));
@@ -198,6 +208,7 @@ public class ModrinthModpackExportTask extends Task<Void> {
             );
 
             zip.putTextFile(JsonUtils.GSON.toJson(manifest), "modrinth.index.json");
+            updateProgress(1.0);
         }
     }
 

@@ -35,12 +35,18 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.jackhuang.hmcl.download.LibraryAnalyzer.LibraryType.*;
 import static org.jackhuang.hmcl.util.logging.Logger.LOG;
 
 public class ServerModpackExportTask extends Task<Void> {
+
+    /// Share of the overall progress attributed to packing files; the remainder covers manifest writing.
+    private static final double PACKING_PROGRESS_SHARE = 0.95;
+
     private final DefaultGameRepository repository;
     private final GameInstanceID instanceId;
     private final ModpackExportInfo exportInfo;
@@ -71,9 +77,10 @@ public class ServerModpackExportTask extends Task<Void> {
         LOG.info("Compressing game files without some files in blacklist, including files or directories: usernamecache.json, asm, logs, backups, versions, assets, usercache.json, libraries, crash-reports, launcher_profiles.json, NVIDIA, TCNodeTracker");
         try (Zipper zip = new Zipper(modpackFile)) {
             Path runDirectory = repository.getRunDirectory(instanceId);
+            Set<String> whitelist = new HashSet<>(exportInfo.getWhitelist());
             List<ModpackConfiguration.FileInformation> files = new ArrayList<>();
-            zip.putDirectory(runDirectory, "overrides", path -> {
-                if (Modpack.acceptFile(path, blackList, exportInfo.getWhitelist())) {
+            zip.putDirectoryProgressed(runDirectory, "overrides", path -> {
+                if (Modpack.acceptFile(path, blackList, whitelist)) {
                     Path file = runDirectory.resolve(path);
                     if (Files.isRegularFile(file)) {
                         String relativePath = runDirectory.relativize(file).normalize().toString().replace(File.separatorChar, '/');
@@ -83,7 +90,7 @@ public class ServerModpackExportTask extends Task<Void> {
                 } else {
                     return false;
                 }
-            });
+            }, progress -> updateProgress(progress * PACKING_PROGRESS_SHARE));
 
             String gameVersion = repository.getGameVersion(instanceId)
                     .orElseThrow(() -> new IOException("Cannot parse the version of " + instanceId));
@@ -104,6 +111,7 @@ public class ServerModpackExportTask extends Task<Void> {
                     addons.add(new ServerModpackManifest.Addon(QUILT.getPatchId(), quiltVersion)));
             ServerModpackManifest manifest = new ServerModpackManifest(exportInfo.getName(), exportInfo.getAuthor(), exportInfo.getVersion(), exportInfo.getDescription(), StringUtils.removeSuffix(exportInfo.getFileApi(), "/"), files, addons);
             zip.putTextFile(JsonUtils.GSON.toJson(manifest), "server-manifest.json");
+            updateProgress(1.0);
         }
     }
 
