@@ -1,6 +1,11 @@
-# 整合包导出性能优化 — 任务书
+# 整合包导出性能优化 — 任务书与实测结果
 
-> 本文件是新会话的执行依据。读完即可开工，无需重新调研。
+> **状态：已完成（A / B / C 三批全部实施并提交）。**
+> §1–§3 与 §5–§7 保留为**执行前的原始计划**，用于追溯决策；
+> **§8 是执行后的实测结论，与原始计划的判断有出入，以后者为准。**
+
+原始计划中若干假设经实测被推翻（尤其是 C 批的优化方向），详见 §8.3。
+唯一未完成的验收项是 §5 的「手工功能回归」，原因见 §8.5。
 
 ---
 
@@ -12,7 +17,8 @@
 | remote `origin` | `https://github.com/Fodoth-jinzi89/HMCL-Neon.git`（你的 fork，可推送） |
 | remote `upstream` | `https://github.com/HMCL-Community/HMCL-Neon.git`（只读上游） |
 | 分支 | `main`，跟踪 `upstream/main` |
-| HEAD | `61ae5671b` `ci: mirror releases to ModelScope` |
+| 起始 HEAD | `61ae5671b` `ci: mirror releases to ModelScope`（执行前） |
+| 结束 HEAD | 见 §8.7 提交记录（执行后） |
 | Gradle | 9.6.1（wrapper 已下载） |
 | 编译目标 | `sourceCompatibility = 17` |
 | 已验证 | `:HMCLCore:compileJava` 通过，798 个 class |
@@ -26,6 +32,26 @@ $env:JAVA_HOME='C:\Program Files\BellSoft\LibericaJDK-21'
 cd 'E:\MCreator\Workspaces\HMCL-Neon'
 ```
 
+### checkstyle 需要联网（执行中实际踩到）
+
+checkstyle 的 `com.puppycrawl.tools:checkstyle:10.24.0` **不在本地 Gradle 缓存里**，
+首次运行必须联网下载。直接用 `--offline` 会报：
+
+```
+Could not resolve com.puppycrawl.tools:checkstyle:10.24.0
+  > No cached version ... available for offline mode
+```
+
+本机需要走代理，且首次下载耗时较长（表现为长时间无输出，**不是卡死**，不要误杀）：
+
+```powershell
+$env:HTTP_PROXY='http://127.0.0.1:10809'
+$env:HTTPS_PROXY='http://127.0.0.1:10809'
+.\gradlew.bat :HMCLCore:checkstyleMain --console=plain     # 不要加 --offline
+```
+
+下载成功后即可离线复用。
+
 ---
 
 ## 1. 问题背景
@@ -37,10 +63,15 @@ HMCL / HMCL-Neon 导出整合包极慢。已通读 `HMCL-dev/HMCL` 的 `main` �
 ```
 ExportWizardProvider.finish()
   └─ ServerModpackExportTask / McbbsModpackExportTask / ModrinthModpackExportTask
-       └─ Zipper.putDirectory()  ← 真正的瓶颈在这
+       ├─ [Modrinth 专属] 逐文件远程查询 ← 实测真正的瓶颈（382 s）
+       └─ Zipper.putDirectory()          ← 实测仅 ~4 s
 ```
 
 所有工作都在**单线程**里串行完成。
+
+> ⚠️ **「真正的瓶颈在这」这个判断经实测是错的。**
+> `Zipper` 打包 1.5 GB 只需约 4 s；Modrinth 的逐文件远程查询要 382 s。
+> 即 Server / Mcbbs 格式本来就很快，慢的是 Modrinth。详见 §8。
 
 ---
 
@@ -252,21 +283,29 @@ try (var stream = Files.walk(dirPath)) {
 
 ### 批次 C — 结构性优化（收益最大，风险最高，可选）
 
+> ⚠️ **本节是执行前的原始假设，其中 C2 的方向经实测已被推翻。**
+> 实际实施的是「Modrinth 批量查询」，实测 382 s → 5.57 s。**执行时请直接看 §8.3，不要照本节动手。**
+
 **C1. 合并读取次数**
 
 「匹配远程 + 算 sha1 + 算 sha512 + 打包」本质都要读同一个文件，应该**一遍读完同时喂多个消费者**（`MessageDigest` 可 `clone()`，或一次读 buffer 分发给多个 digest + CRC32）。
 
 预期能把 5 遍读降到 1~2 遍。
 
-**C2. 并行哈希**
+**C2. 并行哈希** ❌ 已证伪
 
 `ModrinthRemoteAddonRepository` 里已有 `Semaphore(32)` 限流，说明网络层可并发。把「读文件 + 算哈希」放进固定线程池（`Math.min(8, availableProcessors())`），结果收集后再串行写 zip。
 
 注意：`Zipper` 不能并发，只有「算」的部分并行，「写」必须串行。
 
+**实测推翻**：哈希 613 个 jar 仅 0.99 s，并行最多省 0.9 s；
+真正的开销是逐文件 HTTP 请求（382 s）。**该并行的是请求，或更好——减少请求数。**
+
 **C3. 远程匹配结果落盘缓存**
 
 `getRemoteVersionByLocalFile` 结果按文件 `sha1 + size + mtime` 缓存到 `.hmcl/cache/`，二次导出直接命中。
+
+> 批量查询落地后，查询阶段已降到 ~5 s，本项边际收益很低。
 
 ---
 
@@ -349,3 +388,128 @@ cd 'E:\MCreator\Workspaces\HMCL-Neon'
 4. **C 批**按需，单独提 PR
 
 先做 A 批，收益/成本比最高。C 批在没做基准测量前不要动手。
+
+> 实际执行时全部走完了，顺序调整为：A → B1+B2 → B3+B4 →（用户真实测试暴露 0% 卡死）→ B2 修正 → C。
+> 真实测试在计划外提前暴露了一个问题，见 §8.4。
+
+---
+
+## 8. 实测结果（执行后填写）
+
+### 8.1 测试实例
+
+| 项 | 值 |
+|---|---|
+| 实例 | `E:\机械动力魔法大冒险\.minecraft\versions\hkx` |
+| 全实例 | 30714 个文件 / 24.4 GB |
+| 勾选范围 | `config` `kubejs` `mods` `options` `resourcepacks` `shaderpacks` `scripts` `options.txt` `servers.dat` |
+| 勾选后规模 | 7982 个文件 / 1524 MB |
+| mod jar 数 | 613 |
+
+> 注：初次测量时 `config` 高达 20 GB，清理后为 106 MB。若后续复现请先确认 `config` 体积正常。
+
+### 8.2 分阶段实测（`mods` 目录，613 个 jar）
+
+| 阶段 | 耗时 | 单文件均值 |
+|---|---|---|
+| SHA-1 哈希全部 jar | 0.99 s | 1.6 ms |
+| 逐文件 `GET /v2/version_file` | 382 s（外推） | 623 ms |
+| 批量 `POST /v2/version_files` | 2.85 s | — |
+
+结论：**瓶颈 100% 是 HTTP 往返次数，不是本地 CPU。**
+哈希几乎免费，任何并行哈希方案都不会带来收益。
+
+### 8.3 与原始计划的出入（重要）
+
+**C2「并行哈希」是错误方向。**
+
+原始计划假设瓶颈在本地读盘+哈希，据此建议线程池并行。实测哈希 613 个 jar 仅 0.99 s，
+即使完美并行也只省 0.9 s；而远程查询是 382 s。正确的优化是**减少请求数**，不是并行本地计算。
+
+**真正有效的做法：Modrinth 批量查询接口。**
+
+`POST /v2/version_files`（`{hashes: [...], algorithm: "sha1"}`）一次可查多个 hash。
+实测 613 个 hash 一次请求 2.85 s，命中 408 个。
+
+**C1「合并读取次数」收益有限。**
+导出链路里同一文件确实被读多遍，但每遍都是顺序读且受页缓存加速；
+相比之下网络往返是数量级差异，C1 属于「做完更好但没必要优先」。
+
+**C3「落盘缓存」边际收益低。**
+查询阶段已从 382 s 降到 ~5 s，缓存只能省这 5 s，且需处理失效与磁盘增长。
+
+### 8.4 计划外发现：导出卡在 0%
+
+真实测试（非计划项）暴露：Modrinth 导出进度条长时间停在 0%。
+
+原因分两层，均已修复：
+
+1. 进度只在远程匹配循环**结束后**上报一次 → `81e714d36`
+2. 随后暴露出真正的耗时来源是逐文件 HTTP 请求（382 s）→ `5723f3715` 改批量
+
+**这不是单纯的 UI 问题。** 进度条只是表象，底层是每一次文件查询都发一次请求。
+只加进度报告会让用户盯着一个 6 分钟不动的进度条；批量查询才真正解决了等待。
+
+### 8.5 端到端实测
+
+同一实例，Modrinth 格式，走新代码路径：
+
+```
+候选文件 710 个
+hash 0.87s + batchLookup 5.57s + write 3.94s = 10.38s
+```
+
+| 指标 | 值 |
+|---|---|
+| 总耗时 | **10.38 s**（原逐文件路径仅查询阶段就要 382 s） |
+| 产物大小 | 561 MB |
+| zip 条目数 | 8656 |
+| manifest 文件被误打进 `client-overrides` | **0** |
+
+> zip 从旧路径的 1453 MB 降到 561 MB 是**正确的**：467 个 mod 进入 manifest 由客户端单独下载，
+> `client-overrides/` 只保留未匹配部分。
+
+### 8.6 正确性验证
+
+| 验证项 | 方法 | 结果 |
+|---|---|---|
+| 批量查询与逐文件结果一致 | 120 个文件两条路径对比 versionId | agree=120 / mismatch=0 |
+| 流式哈希与旧实现一致 | 覆盖全部长度余数 + 各种 update 切分 | 通过 |
+| CurseForge 流式指纹与旧实现一致 | 与旧内存实现逐字节对比，含跨缓冲边界空白 | 通过 |
+| `Zipper` filter 只执行一次 | 带副作用 filter 计数 | 通过 |
+| 进度单调递增 | 记录全部回调值 | 通过 |
+| 产物内容正确 | 解包检查 manifest 文件未混入 overrides | 0 个 |
+
+### 8.7 提交记录
+
+| commit | 内容 |
+|---|---|
+| `b61ee273e` | A 批：BEST_SPEED + 预压缩零压缩、哈希缓冲 32 KB、正则预编译、白名单换 Set |
+| `594e4b7eb` | B1+B2：`putDirectoryProgressed`、三个任务接进度、修 `Files.walk` 泄漏 |
+| `4388b6d6e` | B3+B4：流式 MurmurHash2 + 两遍流式指纹，附单测 |
+| `81e714d36` | 修正 Modrinth 进度只在循环后上报的问题 |
+| `5723f3715` | C 批：Modrinth 批量查询（实测 382 s → 5.57 s） |
+| `d89927710` | 本任务书入库 |
+
+### 8.8 未完成的验收项
+
+§5「功能回归（手工）」中的 **2、3 两项未做**：
+
+- 解压后 `overrides/` 与改动前逐一比对
+- 用 HMCL 重新导入该包并确认文件齐全
+
+已完成的替代验证：解包检查 8656 个条目、manifest 文件零泄漏（§8.6）。
+但这**不等于**重新导入可用——导入路径会校验 manifest 结构与文件可达性，
+只有真机导入才能确认。建议下次打开 HMCL 时补做这两项。
+
+### 8.9 后续可选方向
+
+按收益排序，**均未实施**：
+
+1. **CurseForge 仍是逐文件**：无批量接口，若开启该项则每个 mod 一次请求。
+   当前已在 Modrinth 命中时跳过，实际影响有限。
+2. **`getRemoteVersionByLocalFile` 内部仍重复算 SHA-1**：
+   `ModrinthRemoteAddonRepository` 会自己算一遍，调用方已算过的值没有传递，多读一遍盘。
+   CPU 成本低，可忽略。
+3. C1 合并读取次数：收益有限，不建议优先做。
+
