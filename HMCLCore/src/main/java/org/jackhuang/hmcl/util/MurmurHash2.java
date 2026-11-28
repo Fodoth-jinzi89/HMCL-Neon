@@ -17,7 +17,11 @@
  */
 package org.jackhuang.hmcl.util;
 
+import org.jetbrains.annotations.NotNullByDefault;
+
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+import java.util.zip.Checksum;
 
 /**
  * Implementation of the MurmurHash2 32-bit and 64-bit hash functions.
@@ -48,6 +52,7 @@ import java.nio.charset.StandardCharsets;
  *   Original MurmurHash2 c++ code</a>
  * @since 1.13
  */
+@NotNullByDefault
 public final class MurmurHash2 {
 
     // Constants for 32-bit variant
@@ -62,6 +67,164 @@ public final class MurmurHash2 {
      * No instance methods.
      */
     private MurmurHash2() {
+    }
+
+    /// Creates a streaming MurmurHash2 32-bit checksum for exactly `length` bytes.
+    ///
+    /// The length is folded into the initial hash state, mirroring [#hash32(byte[], int, int)], so
+    /// feeding the same bytes through this checksum yields an identical value without materializing
+    /// the input. Updates may split the input at arbitrary byte boundaries.
+    ///
+    /// [#Checksum#getValue()] returns the unsigned 32-bit hash as a `long` and does not consume the
+    /// state. Supplying fewer bytes than declared lets the caller keep updating; supplying more than
+    /// declared makes `getValue()` throw until [#Checksum#reset()] is called. Instances are mutable
+    /// and not safe for concurrent use.
+    ///
+    /// @param length the exact number of input bytes
+    /// @param seed   the initial seed value
+    /// @return a checksum initialized with the given length and seed
+    /// @throws IllegalArgumentException if `length` is negative
+    public static Checksum hash32(final long length, final int seed) {
+        if (length < 0)
+            throw new IllegalArgumentException("length must not be negative: " + length);
+        return new Hash32Checksum(length, seed);
+    }
+
+    /// Streaming MurmurHash2 32-bit checksum for a known total input length.
+    private static final class Hash32Checksum implements Checksum {
+
+        /// The exact number of bytes required before a value can be obtained.
+        private final long expectedLength;
+
+        /// The hash state [#reset()] restores.
+        private final int initialHash;
+
+        /// Hash state after all complete four-byte blocks received so far.
+        private int hash;
+
+        /// Number of bytes counted before [#inputLengthExceeded] flips.
+        private long inputLength;
+
+        /// Whether more input arrived than declared.
+        private boolean inputLengthExceeded;
+
+        /// Up to three pending bytes packed in little-endian order.
+        private int tail;
+
+        /// Number of bytes currently held in [#tail].
+        private int tailLength;
+
+        /// @param expectedLength the exact number of input bytes
+        /// @param seed           the initial seed value
+        private Hash32Checksum(long expectedLength, int seed) {
+            this.expectedLength = expectedLength;
+            this.initialHash = seed ^ (int) expectedLength;
+            this.hash = initialHash;
+        }
+
+        /// Incorporates the low eight bits of `value`.
+        ///
+        /// @param value the value whose low eight bits are added
+        @Override
+        public void update(int value) {
+            addInputLength(1);
+            appendByte(value);
+        }
+
+        /// Incorporates `length` bytes starting at `offset`.
+        ///
+        /// @param data   the array holding the input bytes
+        /// @param offset the index of the first input byte
+        /// @param length the number of bytes to incorporate
+        @Override
+        public void update(byte[] data, int offset, int length) {
+            Objects.checkFromIndexSize(offset, length, data.length);
+            addInputLength(length);
+
+            int index = offset;
+            final int end = offset + length;
+
+            while (tailLength != 0 && index < end)
+                appendByte(data[index++]);
+
+            while (index <= end - Integer.BYTES) {
+                mixBlock(ByteArray.getIntLE(data, index));
+                index += Integer.BYTES;
+            }
+
+            while (index < end)
+                appendByte(data[index++]);
+        }
+
+        /// Returns the hash after verifying the declared input length.
+        ///
+        /// @return the unsigned 32-bit hash represented as a `long`
+        /// @throws IllegalStateException if the supplied byte count differs from the declared length
+        @Override
+        public long getValue() {
+            if (inputLengthExceeded)
+                throw new IllegalStateException("Expected " + expectedLength + " bytes, but received more");
+            if (inputLength != expectedLength)
+                throw new IllegalStateException("Expected " + expectedLength + " bytes, but received " + inputLength);
+
+            int result = hash;
+            if (tailLength != 0) {
+                result ^= tail;
+                result *= M32;
+            }
+
+            result ^= result >>> 13;
+            result *= M32;
+            result ^= result >>> 15;
+            return Integer.toUnsignedLong(result);
+        }
+
+        /// Restores the initial state while retaining the declared length and seed.
+        @Override
+        public void reset() {
+            hash = initialHash;
+            inputLength = 0;
+            inputLengthExceeded = false;
+            tail = 0;
+            tailLength = 0;
+        }
+
+        /// Records that `length` more input bytes arrived.
+        ///
+        /// @param length the non-negative number of additional bytes
+        private void addInputLength(int length) {
+            if (inputLengthExceeded)
+                return;
+            if (length > expectedLength - inputLength)
+                inputLengthExceeded = true;
+            else
+                inputLength += length;
+        }
+
+        /// Buffers one byte, mixing the block once four bytes are available.
+        ///
+        /// @param value the value whose low eight bits are appended
+        private void appendByte(int value) {
+            tail |= (value & 0xff) << (tailLength * Byte.SIZE);
+            tailLength++;
+            if (tailLength == Integer.BYTES) {
+                mixBlock(tail);
+                tail = 0;
+                tailLength = 0;
+            }
+        }
+
+        /// Mixes one little-endian four-byte block into the hash state.
+        ///
+        /// @param block the block to mix
+        private void mixBlock(int block) {
+            int mixedBlock = block;
+            mixedBlock *= M32;
+            mixedBlock ^= mixedBlock >>> R32;
+            mixedBlock *= M32;
+            hash *= M32;
+            hash ^= mixedBlock;
+        }
     }
 
     /**

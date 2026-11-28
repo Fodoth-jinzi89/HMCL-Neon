@@ -33,17 +33,19 @@ import org.jackhuang.hmcl.util.versioning.GameVersionNumber;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.Semaphore;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.zip.Checksum;
 
 import static org.jackhuang.hmcl.util.Lang.mapOf;
 import static org.jackhuang.hmcl.util.Pair.pair;
@@ -205,23 +207,65 @@ public final class CurseForgeRemoteAddonRepository implements RemoteAddonReposit
         }
     }
 
+    /// Calculates the CurseForge fingerprint of a file without loading it into memory.
+    ///
+    /// CurseForge hashes the file with whitespace (`0x09`, `0x0A`, `0x0D`, `0x20`) removed, and the
+    /// MurmurHash2 seed depends on that filtered length, so the file is read twice: once to count
+    /// the surviving bytes, once to feed the checksum. Both passes stream through a reused buffer,
+    /// which keeps large addons from being buffered wholesale in the heap.
+    ///
+    /// @param file the file to fingerprint
+    /// @return the unsigned 32-bit fingerprint
+    /// @throws IOException if the file cannot be read
+    static long calculateFingerprint(Path file) throws IOException {
+        byte[] bufferArray = new byte[1024 * 1024];
+        ByteBuffer buffer = ByteBuffer.wrap(bufferArray);
+
+        try (SeekableByteChannel channel = Files.newByteChannel(file, StandardOpenOption.READ)) {
+            long filteredLength = 0;
+            while (channel.read(buffer) > 0) {
+                int len = buffer.position();
+                for (int i = 0; i < len; i++) {
+                    if (!isFingerprintWhitespace(bufferArray[i]))
+                        filteredLength++;
+                }
+                buffer.clear();
+            }
+
+            channel.position(0);
+
+            Checksum hasher = MurmurHash2.hash32(filteredLength, 1);
+            while (channel.read(buffer) > 0) {
+                int len = buffer.position();
+
+                // Drop whitespace in place, then compress the surviving bytes to the front.
+                int writeIndex = 0;
+                for (int i = 0; i < len; i++) {
+                    byte b = bufferArray[i];
+                    if (!isFingerprintWhitespace(b))
+                        bufferArray[writeIndex++] = b;
+                }
+
+                hasher.update(bufferArray, 0, writeIndex);
+                buffer.clear();
+            }
+            return hasher.getValue();
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            throw new IOException(e);
+        }
+    }
+
+    /// Returns whether a byte is one of the whitespace characters CurseForge strips.
+    ///
+    /// @param b the byte to test
+    /// @return `true` for tab, line feed, carriage return, or space
+    private static boolean isFingerprintWhitespace(byte b) {
+        return b == 0x9 || b == 0xa || b == 0xd || b == 0x20;
+    }
+
     @Override
     public Optional<RemoteAddon.Version> getRemoteVersionByLocalFile(Path file) throws IOException {
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        try (InputStream stream = Files.newInputStream(file)) {
-            byte[] buf = new byte[1024];
-            int len;
-            while ((len = stream.read(buf, 0, buf.length)) != -1) {
-                for (int i = 0; i < len; i++) {
-                    byte b = buf[i];
-                    if (b != 0x9 && b != 0xa && b != 0xd && b != 0x20) {
-                        baos.write(b);
-                    }
-                }
-            }
-        }
-
-        long hash = Integer.toUnsignedLong(MurmurHash2.hash32(baos.toByteArray(), baos.size(), 1));
+        long hash = calculateFingerprint(file);
         if (hash == 811513880) { // Workaround for https://github.com/HMCL-dev/HMCL/issues/4597
             return Optional.empty();
         }
