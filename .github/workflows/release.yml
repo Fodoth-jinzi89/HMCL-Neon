@@ -15,6 +15,8 @@ on:
 
 permissions:
   contents: write
+  # Needed to repository_dispatch the VirusTotal scan after a successful publish.
+  actions: write
 
 concurrency:
   group: release-${{ inputs.version }}
@@ -128,6 +130,21 @@ jobs:
             --title "$release_title" \
             --notes-file RELEASE_NOTE.md \
             "${flags[@]}"
+      - name: Queue VirusTotal scan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          # Advisory only: the release is already published, so a dispatch failure must not fail the
+          # job. The scan workflow can always be run by hand.
+          if ! gh api \
+            --method POST \
+            "repos/$GITHUB_REPOSITORY/dispatches" \
+            -f event_type='virustotal-scan-release' \
+            -f "client_payload[version]=$RELEASE_VERSION"; then
+            echo "::warning::Release was published, but the VirusTotal scan was not queued. Run the virustotal-scan workflow manually for $RELEASE_VERSION."
+          fi
       - name: Queue ModelScope release mirror
         shell: bash
         env:
