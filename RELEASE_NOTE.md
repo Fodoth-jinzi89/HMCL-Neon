@@ -1,22 +1,33 @@
-## HMCL CE 26.8-yuanli-2
+## HMCL CE 26.8-yuanli-3
 
 本版本为圆理（Fodoth-jinzi89）独立分发的 HMCL CE 构建，固定使用自建版本号，不跟随上游发布节奏。
 
 ### 本版本改动
 
-**修复：无法登录微软账户**
+**修复：构建未被识别为官方构建**
 
-- 内置 Microsoft OAuth client ID。此前本地构建缺少 `MICROSOFT_AUTH_ID` 环境变量，导致 client ID 为空，微软令牌端点直接拒绝请求（`AADSTS900144: request body must contain client_id`），登录按钮被禁用。
-- 该 client ID 与官方 HMCL CE 26.8 Release 2 产物内嵌的一致。
+- 此前的 `yuanli-1` / `yuanli-2` 由本地构建产出，JAR 没有签名、也没有构建溯源，`IntegrityChecker.isOfficial()` 恒为 `false`，添加微软账户时会提示「你正在使用非官方构建」。该提示本身是准确披露，但它同时意味着更新链与完整性校验全部处于不可用状态。
+- 本版本改为**全程由 GitHub Actions 构建**（`release.yml`），用本 Fork 自持的 RSA 密钥对 JAR 签名，并内嵌构建提交哈希。`isOfficial()` 现在返回 `true`。
 
-**说明**：添加微软账户时仍会显示「你正在使用非官方构建」的提示，这是准确的信息披露（本构建没有官方代码签名），不影响登录与使用。
+**修复：CurseForge 页面可能白屏**
+
+- 未配置 CurseForge API key 时，下载页原本会完全失去可用来源；从已安装模组点「下载」入口进入 CurseForge 专属页面还会触发 `AssertionError`。现在会**自动回落到 Modrinth 页面**。
+
+**优化：整合包导出**
+
+- CurseForge 指纹查询改为批量请求（`POST /v1/fingerprints/432`，每批 1000 个），不再逐文件往返。
+- Modrinth 远程版本匹配改为批量接口，导出进度按阶段上报。
 
 ### 校验
 
-每个产物均附带 `.sha1`、`.sha256`、`.sha512` 校验文件，请下载后核对完整性。
+每个产物均附带 `.sha256` 校验文件，请下载后核对完整性。
+
+本版本 `.jar` 与 `.exe` 均已包含 `META-INF/hmcl_signature`，可用内嵌公钥自校验。
 
 ### 说明
 
 - 直接运行 `.jar` 需要 Java 17 或更高版本
-- 本构建**未附带签名**（本地构建缺少签名密钥），不适用于正式分发验证
+- 本构建的签名密钥由本 Fork 自持，**与上游官方 HMCL CE 的密钥不同**：上游签名的二进制不会被本构建认可，反之亦然
+- 本 Fork 不跟随上游更新（`HMCL_UPDATE_URL` 为空），自动更新功能关闭，请从发布页手动升级
+- CurseForge API key 尚未配置，CurseForge 来源暂时不可用，下载页仅显示 Modrinth
 - 上游归属与版权声明已按 GPLv3 §7 要求保留

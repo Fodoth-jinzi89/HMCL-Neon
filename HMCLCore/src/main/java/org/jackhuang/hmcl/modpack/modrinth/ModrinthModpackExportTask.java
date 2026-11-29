@@ -227,7 +227,13 @@ public class ModrinthModpackExportTask extends Task<Void> {
                 String sha1 = sha1ByFile.get(file);
                 try {
                     RemoteAddon.Version modrinthVersion = modrinthByHash.get(sha1);
-                    RemoteAddon.Version curseForgeVersion = curseForgeByFingerprint.get(fingerprintByFile.get(file));
+                    // Fingerprints exist only for the files Modrinth did not resolve, so the lookup
+                    // must be skipped rather than performed with a null key: the maps involved are
+                    // immutable, and their get(null) throws instead of returning null.
+                    Long fingerprint = fingerprintByFile.get(file);
+                    RemoteAddon.Version curseForgeVersion = fingerprint != null
+                            ? curseForgeByFingerprint.get(fingerprint)
+                            : null;
                     ModrinthManifest.File fileEntry = buildRemoteFile(file, relativePath, sha1,
                             modrinthVersion, curseForgeVersion);
                     if (fileEntry != null) {
