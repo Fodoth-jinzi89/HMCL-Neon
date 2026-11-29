@@ -36,6 +36,10 @@ const BASELINES = {
 // Engines retune independently and the totals differ slightly, so small gaps are noise.
 const VERDICT_TOLERANCE = 2;
 
+// HTML comment delimiting the report section on a release page. It is invisible when rendered and
+// lets a re-run replace the section instead of appending a second copy.
+const REPORT_MARKER = "<!-- virustotal-report -->";
+
 /// Picks the baseline for an artifact from its extension.
 function baselineFor(name) {
     const dot = name.lastIndexOf(".");
@@ -215,4 +219,12 @@ module.exports = async ({ core }) => {
     await core.summary?.addHeading?.("VirusTotal");
     await core.summary?.addRaw?.(summary);
     await core.summary?.write?.();
+
+    // The workflow appends this to the release page, so the numbers ship with the version rather
+    // than living only in a workflow log nobody reads. The marker lets a re-run replace the section.
+    const reportFile = process.env.VT_REPORT_FILE;
+    if (reportFile) {
+        require("fs").writeFileSync(reportFile, `${REPORT_MARKER}\n${summary}\n`, "utf8");
+        console.log(`\nreport written to ${reportFile}`);
+    }
 };

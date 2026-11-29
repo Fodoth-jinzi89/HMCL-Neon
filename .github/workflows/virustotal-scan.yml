@@ -15,7 +15,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: virustotal-scan-${{ github.event.client_payload.version || inputs.version }}
@@ -98,7 +98,47 @@ jobs:
         env:
           # github-script does not forward the workflow-level env to the script, so pass it here.
           VT_API_KEY: ${{ env.VT_API_KEY }}
+          VT_REPORT_FILE: ${{ runner.temp }}/virustotal-report.md
         with:
           script: |
             const script = require("./.github/scripts/virustotal-scan.js");
             await script({ github, context, core });
+
+      - name: Publish the report on the release page
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/virustotal-report.md"
+          if [[ ! -s "$report" ]]; then
+            echo "No report was produced; leaving the release page untouched."
+            exit 0
+          fi
+
+          # Replace an earlier section rather than appending a second copy. Trimming trailing
+          # newlines first keeps repeated runs from accumulating blank lines.
+          body="$(gh release view "v$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
+          marker='<!-- virustotal-report -->'
+          if grep -qF "$marker" <<<"$body"; then
+            head_part="${body%%"$marker"*}"
+          else
+            head_part="$body"
+          fi
+          while [[ "$head_part" == *$'\n' ]]; do
+            head_part="${head_part%$'\n'}"
+          done
+
+          if [[ -n "$head_part" ]]; then
+            {
+              printf '%s\n\n' "$head_part"
+              cat "$report"
+            } > "$RUNNER_TEMP/release-body.md"
+          else
+            cp "$report" "$RUNNER_TEMP/release-body.md"
+          fi
+
+          gh release edit "v$RELEASE_VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$RUNNER_TEMP/release-body.md"
+          echo "Published the VirusTotal report on v$RELEASE_VERSION."
