@@ -63,6 +63,17 @@ public final class CurseForgeRemoteAddonRepository implements RemoteAddonReposit
 
     private static final int WORD_PERFECT_MATCH_WEIGHT = 5;
 
+    /// CurseForge fingerprint that must never be matched.
+    ///
+    /// @see <a href="https://github.com/HMCL-dev/HMCL/issues/4597">Workaround for issue #4597</a>
+    private static final long FINGERPRINT_WORKAROUND = 811513880;
+
+    /// Maximum fingerprints sent to `POST /v1/fingerprints/{gameId}` per request.
+    ///
+    /// The endpoint accepts a list; 1000 keeps the body small while still collapsing hundreds of
+    /// per-file round trips into a single request.
+    private static final int FINGERPRINT_BATCH_LIMIT = 1000;
+
     private static <R extends HttpRequest> R withApiKey(R request) {
         if (request.getUrl().startsWith(PREFIX) && !API_KEY.isEmpty()) {
             request.header("X-API-KEY", API_KEY);
@@ -214,10 +225,13 @@ public final class CurseForgeRemoteAddonRepository implements RemoteAddonReposit
     /// the surviving bytes, once to feed the checksum. Both passes stream through a reused buffer,
     /// which keeps large addons from being buffered wholesale in the heap.
     ///
+    /// Callers that resolve a whole batch of files should prefer
+    /// [#getRemoteVersionsByFingerprints(Collection)] so the fingerprints can be sent in one request.
+    ///
     /// @param file the file to fingerprint
     /// @return the unsigned 32-bit fingerprint
     /// @throws IOException if the file cannot be read
-    static long calculateFingerprint(Path file) throws IOException {
+    public static long calculateFingerprint(Path file) throws IOException {
         byte[] bufferArray = new byte[1024 * 1024];
         ByteBuffer buffer = ByteBuffer.wrap(bufferArray);
 
@@ -266,7 +280,7 @@ public final class CurseForgeRemoteAddonRepository implements RemoteAddonReposit
     @Override
     public Optional<RemoteAddon.Version> getRemoteVersionByLocalFile(Path file) throws IOException {
         long hash = calculateFingerprint(file);
-        if (hash == 811513880) { // Workaround for https://github.com/HMCL-dev/HMCL/issues/4597
+        if (hash == FINGERPRINT_WORKAROUND) {
             return Optional.empty();
         }
 
@@ -284,6 +298,65 @@ public final class CurseForgeRemoteAddonRepository implements RemoteAddonReposit
         } finally {
             SEMAPHORE.release();
         }
+    }
+
+    /// Resolves many local file fingerprints in bulk.
+    ///
+    /// Uses `POST /v1/fingerprints/432`, which accepts a list of fingerprints. Callers that already
+    /// hold a batch of files should prefer this over [#getRemoteVersionByLocalFile(Path)]: each
+    /// per-file call is a separate round trip, so exporting a few hundred mods costs hundreds of
+    /// requests.
+    ///
+    /// The request is split into batches of [#FINGERPRINT_BATCH_LIMIT] fingerprints. Fingerprints
+    /// that CurseForge does not know are simply absent from the returned map; a batch that fails is
+    /// logged and skipped so one bad request cannot abort the whole export.
+    ///
+    /// @param fingerprints the unsigned 32-bit fingerprints calculated by [#calculateFingerprint(Path)]
+    /// @return a map from fingerprint to the matching version, containing only known fingerprints
+    /// @throws IOException never for unknown fingerprints; only fatal local failures propagate
+    public Map<Long, RemoteAddon.Version> getRemoteVersionsByFingerprints(Collection<Long> fingerprints) throws IOException {
+        Map<Long, RemoteAddon.Version> result = new HashMap<>();
+        List<Long> pending = fingerprints.stream()
+                .filter(fingerprint -> fingerprint != FINGERPRINT_WORKAROUND)
+                .distinct()
+                .toList();
+        if (pending.isEmpty())
+            return result;
+
+        for (int start = 0; start < pending.size(); start += FINGERPRINT_BATCH_LIMIT) {
+            List<Long> batch = pending.subList(start, Math.min(start + FINGERPRINT_BATCH_LIMIT, pending.size()));
+
+            Response<FingerprintMatchesResult> response;
+            SEMAPHORE.acquireUninterruptibly();
+            try {
+                response = withApiKey(HttpRequest.POST(PREFIX + "/v1/fingerprints/432"))
+                        .json(mapOf(pair("fingerprints", batch)))
+                        .getJson(Response.typeOf(FingerprintMatchesResult.class));
+            } catch (IOException | RuntimeException e) {
+                LOG.warning("Failed to resolve " + batch.size() + " CurseForge fingerprints", e);
+                continue;
+            } finally {
+                SEMAPHORE.release();
+            }
+
+            if (response == null || response.data() == null || response.data().exactMatches() == null)
+                continue;
+
+            for (FingerprintMatch match : response.data().exactMatches()) {
+                if (match.file() == null)
+                    continue;
+
+                // The response does not echo the requested fingerprint for every match, so the
+                // matched file's own fingerprint is the reliable key.
+                long fingerprint = match.file().fileFingerprint();
+                if (fingerprint == 0)
+                    fingerprint = Integer.toUnsignedLong(match.id());
+
+                result.put(fingerprint, match.file().toVersion());
+            }
+        }
+
+        return result;
     }
 
     @Override

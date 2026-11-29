@@ -48,8 +48,11 @@ public class ModrinthModpackExportTask extends Task<Void> {
     /// Share of the overall progress attributed to remote version matching.
     private static final double REMOTE_MATCH_PROGRESS_SHARE = 0.5;
 
-    /// Share of the remote-match phase spent hashing, before the batch lookup runs.
-    private static final double HASH_PROGRESS_SHARE = 0.2;
+    /// Share of the remote-match phase spent computing SHA-1 values, before the batched lookups run.
+    private static final double SHA1_PROGRESS_END = 0.15;
+
+    /// Share of the remote-match phase spent computing CurseForge fingerprints.
+    private static final double CURSEFORGE_PROGRESS_END = 0.85;
 
     private final DefaultGameRepository repository;
     private final GameInstanceID instanceId;
@@ -80,27 +83,6 @@ public class ModrinthModpackExportTask extends Task<Void> {
     /// @return the relative path with forward slashes
     private static String relativePathOf(Path runDirectory, Path file) {
         return runDirectory.relativize(file).normalize().toString().replace(File.separatorChar, '/');
-    }
-
-    /// Resolves the CurseForge version of a file, skipping the lookup when it cannot add anything.
-    ///
-    /// CurseForge only offers a per-file fingerprint endpoint, so this stays one request per file.
-    /// When the export is configured to skip CurseForge, the API is unconfigured, or Modrinth already
-    /// resolved the file, the request is avoided entirely.
-    ///
-    /// @param file             the local file
-    /// @param resolvedByModrinth whether Modrinth already returned a version for this file
-    /// @return the CurseForge version, or null when not looked up or not matched
-    private @Nullable RemoteAddon.Version resolveCurseForgeVersion(Path file, boolean resolvedByModrinth) {
-        if (resolvedByModrinth || info.isSkipCurseForgeRemoteFiles() || !CurseForgeRemoteAddonRepository.isAvailable())
-            return null;
-
-        try {
-            return CurseForgeRemoteAddonRepository.MODS.getRemoteVersionByLocalFile(file).orElse(null);
-        } catch (IOException e) {
-            LOG.warning("Failed to get remote file from CurseForge for: " + file, e);
-            return null;
-        }
     }
 
     /// Builds a manifest entry for a file whose remote versions are already resolved.
@@ -190,7 +172,8 @@ public class ModrinthModpackExportTask extends Task<Void> {
             for (int i = 0; i < candidateCount; i++) {
                 Path file = candidates.get(i);
                 sha1ByFile.put(file, DigestUtils.digestToString("SHA-1", file));
-                updateProgress((double) (i + 1) / candidateCount * HASH_PROGRESS_SHARE);
+                updateProgress(REMOTE_MATCH_PROGRESS_SHARE * SHA1_PROGRESS_END
+                        * (double) (i + 1) / candidateCount);
             }
 
             Map<String, RemoteAddon.Version> modrinthByHash = Map.of();
@@ -203,13 +186,48 @@ public class ModrinthModpackExportTask extends Task<Void> {
                 }
             }
 
+            // CurseForge's fingerprint endpoint also accepts a list, so the lookups for everything
+            // Modrinth could not resolve are collapsed into a single request as well. Only files
+            // left over by Modrinth need a fingerprint, which also avoids reading those twice.
+            Map<Path, Long> fingerprintByFile = new HashMap<>();
+            Map<Long, RemoteAddon.Version> curseForgeByFingerprint = Map.of();
+            if (!info.isSkipCurseForgeRemoteFiles() && CurseForgeRemoteAddonRepository.isAvailable()) {
+                List<Path> unresolved = new ArrayList<>();
+                for (Path file : candidates) {
+                    if (!modrinthByHash.containsKey(sha1ByFile.get(file)))
+                        unresolved.add(file);
+                }
+
+                int unresolvedCount = unresolved.size();
+                for (int i = 0; i < unresolvedCount; i++) {
+                    Path file = unresolved.get(i);
+                    try {
+                        fingerprintByFile.put(file, CurseForgeRemoteAddonRepository.calculateFingerprint(file));
+                    } catch (IOException e) {
+                        LOG.warning("Failed to calculate CurseForge fingerprint for: " + file, e);
+                    }
+                    updateProgress(REMOTE_MATCH_PROGRESS_SHARE * (SHA1_PROGRESS_END
+                            + (CURSEFORGE_PROGRESS_END - SHA1_PROGRESS_END)
+                            * (double) (i + 1) / unresolvedCount));
+                }
+
+                if (!fingerprintByFile.isEmpty()) {
+                    try {
+                        curseForgeByFingerprint = CurseForgeRemoteAddonRepository.MODS
+                                .getRemoteVersionsByFingerprints(fingerprintByFile.values());
+                    } catch (IOException e) {
+                        LOG.warning("Failed to resolve CurseForge versions in bulk", e);
+                    }
+                }
+            }
+
             for (int i = 0; i < candidateCount; i++) {
                 Path file = candidates.get(i);
                 String relativePath = relativePathOf(runDirectory, file);
                 String sha1 = sha1ByFile.get(file);
                 try {
                     RemoteAddon.Version modrinthVersion = modrinthByHash.get(sha1);
-                    RemoteAddon.Version curseForgeVersion = resolveCurseForgeVersion(file, modrinthVersion != null);
+                    RemoteAddon.Version curseForgeVersion = curseForgeByFingerprint.get(fingerprintByFile.get(file));
                     ModrinthManifest.File fileEntry = buildRemoteFile(file, relativePath, sha1,
                             modrinthVersion, curseForgeVersion);
                     if (fileEntry != null) {
@@ -219,7 +237,8 @@ public class ModrinthModpackExportTask extends Task<Void> {
                 } catch (IOException e) {
                     LOG.warning("Failed to process file: " + file, e);
                 }
-                updateProgress(REMOTE_MATCH_PROGRESS_SHARE * (double) (i + 1) / candidateCount);
+                updateProgress(REMOTE_MATCH_PROGRESS_SHARE * (CURSEFORGE_PROGRESS_END
+                        + (1.0 - CURSEFORGE_PROGRESS_END) * (double) (i + 1) / candidateCount));
             }
             if (candidateCount == 0)
                 updateProgress(REMOTE_MATCH_PROGRESS_SHARE);

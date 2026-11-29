@@ -512,10 +512,31 @@ hash 0.87s + batchLookup 5.57s + write 3.94s = 10.38s
 
 按收益排序，**均未实施**：
 
-1. **CurseForge 仍是逐文件**：无批量接口，若开启该项则每个 mod 一次请求。
-   当前已在 Modrinth 命中时跳过，实际影响有限。
+1. ~~**CurseForge 仍是逐文件**：无批量接口，若开启该项则每个 mod 一次请求。~~
+   该判断有误：`POST /v1/fingerprints/{gameId}` 接受指纹列表。已于 §8.10 改为批量。
 2. **`getRemoteVersionByLocalFile` 内部仍重复算 SHA-1**：
    `ModrinthRemoteAddonRepository` 会自己算一遍，调用方已算过的值没有传递，多读一遍盘。
    CPU 成本低，可忽略。
 3. C1 合并读取次数：收益有限，不建议优先做。
+
+### 8.10 CurseForge 批量指纹查询
+
+`CurseForgeRemoteAddonRepository` 原先注释称「CurseForge 只有逐文件指纹接口」，与官方文档
+不符：`POST /v1/fingerprints/432` 的请求体就是 `{ "fingerprints": [...] }`。
+
+改造内容：
+
+- 新增 `getRemoteVersionsByFingerprints(Collection<Long>)`，按 1000 个指纹分批请求；
+  未命中或单批失败都只是缺失该批结果，不中断导出。
+- `ModrinthModpackExportTask` 在 Modrinth 批量解析后，只对**未命中**的文件计算指纹
+  （`calculateFingerprint` 改为 public），再一次性批量查询 CurseForge。
+- 进度分配：SHA-1 `0~15%`、CurseForge 指纹 `15~85%`、组装 manifest `85~100%`
+  （均为远程匹配阶段的占比）。
+
+结果映射按返回 `file.fileFingerprint` 建立（该字段缺失时回退到 `FingerprintMatch.id` 的无符号值），
+避免响应顺序与请求顺序不一致导致错配。
+
+未做真机计时：本机没有配置 CurseForge API Key 的整合包实例，**不给出提速倍数**。
+可预期的收益是请求数从「每个未命中 mod 一次」降到「每 1000 个 fingerprint 一次」。
+
 
