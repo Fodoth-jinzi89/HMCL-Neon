@@ -18,6 +18,43 @@ const UPLOAD_LIMIT = 32 * 1024 * 1024;
 const POLL_ATTEMPTS = 20;
 const POLL_DELAY_MS = 15000;
 
+// Reference points for the verdict column. Without them the raw count is meaningless: jar artifacts
+// structurally score higher than exes, and the upstream build hits the same heuristic families.
+//
+// * jar: HMCL CE 26.8 Release 2, sha256 8a91badee0e25438f9c5296bb80203870301044ed7ed6eebe9a10
+//   900bc8c0611, 14 flagged by 75 engines. It overlaps us on Gen:Trojan.Heur3.LPT.By0@amrAiHlib,
+//   Mal/Generic-S and W32/PossibleThreat, which are JAR-container heuristics.
+// * exe: upstream HMCL 3.16.3, sha256 edbd634912954fef8c4b62d497feafb18a6a693a8dd7e7487b1815
+//   5aa250d83c, 4 flagged by 72 engines. Upstream never uploaded its own 26.8 Windows artifact, so
+//   this is the nearest one that exists. Note it shares APEX, Gridinsoft and VBA32 with us, and it
+//   carries years of submission history that a fresh fork build does not.
+const BASELINES = {
+    jar: { flagged: 14, engines: 75, source: "HMCL CE 26.8 Release 2" },
+    exe: { flagged: 4, engines: 72, source: "HMCL 3.16.3" },
+};
+
+// Engines retune independently and the totals differ slightly, so small gaps are noise.
+const VERDICT_TOLERANCE = 2;
+
+/// Picks the baseline for an artifact from its extension.
+function baselineFor(name) {
+    const dot = name.lastIndexOf(".");
+    const extension = dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+    return BASELINES[extension] ?? null;
+}
+
+/// States how an artifact compares with its baseline instead of leaving a bare count to interpret.
+function verdictFor(flagged, baseline) {
+    if (baseline == null) {
+        return "无官方基线";
+    }
+    const delta = flagged - baseline.flagged;
+    if (Math.abs(delta) <= VERDICT_TOLERANCE) {
+        return "与官方持平";
+    }
+    return delta > 0 ? `高于官方 ${delta}` : `低于官方 ${-delta}`;
+}
+
 /// Sleeps between analyses lookups; the public API is rate limited to 4 requests per minute.
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -121,7 +158,7 @@ module.exports = async ({ core }) => {
         if (size > UPLOAD_LIMIT) {
             const mib = (size / 1024 / 1024).toFixed(1);
             console.log(`  skipped: ${mib} MiB exceeds the ${UPLOAD_LIMIT / 1024 / 1024} MiB upload limit`);
-            rows.push(`| ${name} | skipped | ${mib} MiB exceeds upload limit |`);
+            rows.push(`| ${name} | skipped | — | ${mib} MiB exceeds upload limit | — |`);
             continue;
         }
 
@@ -135,19 +172,21 @@ module.exports = async ({ core }) => {
 
         if (report == null) {
             console.log("  no report available");
-            rows.push(`| ${name} | unknown | no report |`);
+            rows.push(`| ${name} | unknown | — | no report | — |`);
             continue;
         }
 
         const { flagged, engines, labels } = summarise(report);
-        const verdict = flagged === 0 ? "clean" : `${flagged} flagged`;
-        console.log(`  ${verdict} of ${engines} engines`);
+        const baseline = baselineFor(name);
+        const verdict = verdictFor(flagged, baseline);
+        console.log(`  ${flagged}/${engines} flagged — ${verdict}`);
         for (const label of labels) {
             console.log(`    - ${label}`);
         }
 
         const url = `https://www.virustotal.com/gui/file/${sha256}`;
-        rows.push(`| [${name}](${url}) | ${flagged}/${engines} | ${labels.slice(0, 3).join("<br>") || "—"} |`);
+        const reference = baseline == null ? "—" : `${baseline.flagged}/${baseline.engines}（${baseline.source}）`;
+        rows.push(`| [${name}](${url}) | ${flagged}/${engines} | ${reference} | ${verdict} | ${labels.slice(0, 3).join("<br>") || "—"} |`);
         console.log(`  report: ${url}`);
 
         await core.summary?.addLink?.({ label: name, url });
@@ -156,12 +195,20 @@ module.exports = async ({ core }) => {
     const summary = [
         "### VirusTotal",
         "",
-        "| Artifact | Flagged / engines | Detections |",
-        "| --- | --- | --- |",
+        "| Artifact | Flagged / engines | Baseline | Verdict | Detections |",
+        "| --- | --- | --- | --- | --- |",
         ...rows,
         "",
-        "This is advisory only. A fork build has no vendor reputation, so heuristic engines flag it;",
-        "see the release notes. The gate does not fail the release on detections.",
+        "Advisory only; detections never fail a release.",
+        "",
+        "- The jar baseline is the upstream HMCL CE 26.8 Release 2 artifact, which overlaps this fork",
+        "  on `Gen:Trojan.Heur3.LPT.By0@amrAiHlib`, `Mal/Generic-S` and `W32/PossibleThreat`. Those are",
+        "  JAR-container heuristics, not a property of this fork.",
+        "- The exe baseline is upstream HMCL 3.16.3, the newest official Windows build known to",
+        "  VirusTotal. It already shares APEX, Gridinsoft and VBA32 with this fork's exe, and it carries",
+        "  years of submission history that a fresh fork build does not have.",
+        "- Verdicts within ±" + VERDICT_TOLERANCE + " engines of the baseline read as level: engines retune",
+        "  independently and the reported totals differ by a few either way.",
     ].join("\n");
 
     console.log(`\n${summary}`);
