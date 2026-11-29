@@ -22,7 +22,6 @@ concurrency:
 
 jobs:
   release:
-    if: github.repository == 'HMCL-Community/HMCL-CE'
     runs-on: ubuntu-latest
     steps:
       - name: Validate version
@@ -30,7 +29,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+(\.[0-9]+)+(-(release|beta|preview)\.[0-9]+)?$ ]]; then
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+(\.[0-9]+)+(-(release|beta|preview)\.[0-9]+|-yuanli-[0-9]+)?$ ]]; then
             echo "Invalid release version: $RELEASE_VERSION" >&2
             exit 1
           fi
@@ -99,6 +98,7 @@ jobs:
           release_title="HMCL CE ${RELEASE_VERSION/-release./ Release }"
           release_title="${release_title/-beta./ Beta }"
           release_title="${release_title/-preview./ Preview }"
+          release_title="${release_title/-yuanli-/ Yuanli }"
           {
             echo "$release_title"
             echo
@@ -120,6 +120,7 @@ jobs:
           release_title="HMCL CE ${RELEASE_VERSION/-release./ Release }"
           release_title="${release_title/-beta./ Beta }"
           release_title="${release_title/-preview./ Preview }"
+          release_title="${release_title/-yuanli-/ Yuanli }"
           gh release create "v$RELEASE_VERSION" \
             HMCL/build/libs/HMCL-CE-$RELEASE_VERSION.{jar,exe,sh,deb} \
             HMCL/build/libs/HMCL-CE-$RELEASE_VERSION.{jar,exe,sh,deb}.sha256 \
@@ -133,6 +134,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
+          # The mirror publishes to HMCL-Community's ModelScope dataset and only listens to the
+          # upstream repository, so a dispatch from this fork would never be served. Say so instead
+          # of failing the release after it has already been published.
+          if [[ "$GITHUB_REPOSITORY" != "HMCL-Community/HMCL-CE" ]]; then
+            echo "::notice::ModelScope mirror is not configured for $GITHUB_REPOSITORY; skipping."
+            exit 0
+          fi
           if ! gh api \
             --method POST \
             "repos/$GITHUB_REPOSITORY/dispatches" \

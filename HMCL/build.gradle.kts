@@ -11,6 +11,7 @@ import org.jackhuang.hmcl.gradle.utils.PropertiesUtils
 import groovy.json.JsonSlurper
 import java.math.BigDecimal
 import java.net.URI
+import java.nio.charset.StandardCharsets
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -118,7 +119,7 @@ fun attachSignature(jar: File) {
             .sorted(Comparator.comparing { it.name })
             .filter { it.name != "META-INF/hmcl_signature" }
             .forEach {
-                signer.update(digest("SHA-512", it.name.toByteArray()))
+                signer.update(digest("SHA-512", it.name.toByteArray(StandardCharsets.UTF_8)))
                 signer.update(digest("SHA-512", zip.getInputStream(it).readBytes()))
             }
     }

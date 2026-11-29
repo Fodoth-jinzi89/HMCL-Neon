@@ -35,7 +35,18 @@ public final class HMCLLocalizedDownloadListPage extends DownloadListPage {
         return new HMCLLocalizedDownloadListPage(callback, instanceSelection, RemoteAddon.Type.MOD, CurseForgeRemoteAddonRepository.MODS, ModrinthRemoteAddonRepository.MODS);
     }
 
+    /// Builds a mod list restricted to CurseForge.
+    ///
+    /// Falls back to the Modrinth list when CurseForge has no API key configured. A build without
+    /// that key has no usable CurseForge source, so restricting the list to it would leave the page
+    /// with no source at all.
+    ///
+    /// @param callback          the download callback
+    /// @param instanceSelection whether the user picks a target instance
+    /// @return a CurseForge mod list, or the Modrinth one when CurseForge is unavailable
     public static DownloadListPage ofCurseForgeMod(DownloadPage.DownloadCallback callback, boolean instanceSelection) {
+        if (!CurseForgeRemoteAddonRepository.isAvailable())
+            return ofModrinthMod(callback, instanceSelection);
         return new HMCLLocalizedDownloadListPage(callback, instanceSelection, RemoteAddon.Type.MOD, CurseForgeRemoteAddonRepository.MODS, null);
     }
 
@@ -51,7 +62,17 @@ public final class HMCLLocalizedDownloadListPage extends DownloadListPage {
         return new HMCLLocalizedDownloadListPage(callback, instanceSelection, RemoteAddon.Type.RESOURCE_PACK, CurseForgeRemoteAddonRepository.RESOURCE_PACKS, ModrinthRemoteAddonRepository.RESOURCE_PACKS);
     }
 
+    /// Builds a resource pack list restricted to CurseForge.
+    ///
+    /// Falls back to the Modrinth list when CurseForge has no API key configured, for the same
+    /// reason as [#ofCurseForgeMod(DownloadPage.DownloadCallback, boolean)].
+    ///
+    /// @param callback          the download callback
+    /// @param instanceSelection whether the user picks a target instance
+    /// @return a CurseForge resource pack list, or the Modrinth one when CurseForge is unavailable
     public static DownloadListPage ofCurseForgeResourcePack(DownloadPage.DownloadCallback callback, boolean instanceSelection) {
+        if (!CurseForgeRemoteAddonRepository.isAvailable())
+            return ofModrinthResourcePack(callback, instanceSelection);
         return new HMCLLocalizedDownloadListPage(callback, instanceSelection, RemoteAddon.Type.RESOURCE_PACK, CurseForgeRemoteAddonRepository.RESOURCE_PACKS, null);
     }
 
