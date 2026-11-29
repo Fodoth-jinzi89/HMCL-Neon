@@ -95,6 +95,9 @@ jobs:
 
       - name: Scan
         uses: actions/github-script@373c709c69115d41ff229c7e5df9f8788daa9553 # v9
+        env:
+          # github-script does not forward the workflow-level env to the script, so pass it here.
+          VT_API_KEY: ${{ env.VT_API_KEY }}
         with:
           script: |
             const script = require("./.github/scripts/virustotal-scan.js");
