@@ -81,12 +81,17 @@ jobs:
             name="HMCL-CE-$RELEASE_VERSION.$extension"
             sha256="$(sha256sum "$file" | cut -d' ' -f1)"
             size="$(stat -c %s "$file")"
-            entries="$(jq --arg name "$name" --arg sha "$sha256" --arg path "$file" \
-              --argjson size "$size" \
-              '. + [{name: $name, sha256: $sha, path: $path, size: $size}]' <<<"$entries")"
+            entries="$(printf '%s' "$entries" \
+              | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin) + [dict(name=sys.argv[1], sha256=sys.argv[2], path=sys.argv[3], size=int(sys.argv[4]))]))' \
+                "$name" "$sha256" "$file" "$size")"
           done
-          printf 'VT_ARTIFACTS=%s\n' "$entries" >> "$GITHUB_ENV"
-          jq . <<<"$entries"
+          # $GITHUB_ENV is line-oriented, so a multi-line JSON value needs the heredoc form.
+          {
+            echo 'VT_ARTIFACTS<<VT_ARTIFACTS_EOF'
+            printf '%s\n' "$entries"
+            echo 'VT_ARTIFACTS_EOF'
+          } >> "$GITHUB_ENV"
+          printf '%s\n' "$entries"
 
       - name: Scan
         uses: actions/github-script@373c709c69115d41ff229c7e5df9f8788daa9553 # v9
