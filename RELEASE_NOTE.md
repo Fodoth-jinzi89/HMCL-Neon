@@ -1,13 +1,19 @@
-## HMCL CE 26.8-yuanli-3
+## HMCL CE 26.8-yuanli-4
 
 本版本为圆理（Fodoth-jinzi89）独立分发的 HMCL CE 构建，固定使用自建版本号，不跟随上游发布节奏。
 
 ### 本版本改动
 
+**修复：`yuanli-3` 导出整合包必定崩溃**
+
+- `yuanli-3` 的 Modrinth 整合包导出 100% 失败，与服务端、网络和整合包内容均无关，报错为 `NullPointerException`（`ModrinthModpackExportTask.java:230`）。
+- 成因：CurseForge 查询改为批量指纹匹配后，把「仅有未匹配文件才有的指纹」直接当成 key 使用。被 Modrinth 匹配到的文件取出来是 `null`，而接收侧初始值为 `Map.of()`，不可变 Map 的 `get(null)` 会抛异常而非返回 `null`。未配置 CurseForge API key 时 `fingerprintByFile` 根本不会填充，等于每个文件都是 `null` key。
+- 现在先取指纹，取不到即跳过 CurseForge 配对。
+
 **修复：构建未被识别为官方构建**
 
-- 此前的 `yuanli-1` / `yuanli-2` 由本地构建产出，JAR 没有签名、也没有构建溯源，`IntegrityChecker.isOfficial()` 恒为 `false`，添加微软账户时会提示「你正在使用非官方构建」。该提示本身是准确披露，但它同时意味着更新链与完整性校验全部处于不可用状态。
-- 本版本改为**全程由 GitHub Actions 构建**（`release.yml`），用本 Fork 自持的 RSA 密钥对 JAR 签名，并内嵌构建提交哈希。`isOfficial()` 现在返回 `true`。
+- `yuanli-1` / `yuanli-2` 由本地构建产出，JAR 没有签名、也没有构建溯源，`IntegrityChecker.isOfficial()` 恒为 `false`，添加微软账户时会提示「你正在使用非官方构建」。该提示本身是准确披露，但同时也意味着更新链与完整性校验不可用。
+- 自 `yuanli-3` 起改为**全程由 GitHub Actions 构建**（`release.yml`），用本 Fork 自持的 RSA 密钥对 JAR 签名并内嵌构建提交哈希，`isOfficial()` 返回 `true`。
 
 **修复：CurseForge 页面可能白屏**
 
