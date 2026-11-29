@@ -1,0 +1,96 @@
+name: Scan Releases with VirusTotal
+
+# Advisory scan of published artifacts. Detections do not fail the release: a fork build has no
+# vendor reputation, so heuristic engines flag it regardless of what the code does. The point is to
+# see the numbers and the engine names, and to notice a real regression later.
+
+on:
+  repository_dispatch:
+    types: [virustotal-scan-release]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without the leading v
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: virustotal-scan-${{ github.event.client_payload.version || inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    env:
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
+    steps:
+      - name: Resolve release version
+        shell: bash
+        env:
+          DISPATCH_VERSION: ${{ github.event.client_payload.version }}
+          MANUAL_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          release_version="${DISPATCH_VERSION:-${MANUAL_VERSION:-}}"
+          if [[ ! "$release_version" =~ ^[0-9]+(\.[0-9]+)+(-(release|beta|preview)\.[0-9]+|-yuanli-[0-9]+)?$ ]]; then
+            echo "Invalid release version: $release_version" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$release_version" >> "$GITHUB_ENV"
+
+      - name: Check for an API key
+        shell: bash
+        run: |
+          if [[ -z "${VT_API_KEY:-}" ]]; then
+            echo "::warning::VT_API_KEY is not configured; this scan will do nothing."
+          fi
+
+      - name: Checkout scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: true
+
+      - name: Download release artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/vt-assets"
+          mkdir -p "$assets"
+          gh release download "v$RELEASE_VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "HMCL-CE-$RELEASE_VERSION.jar" \
+            --pattern "HMCL-CE-$RELEASE_VERSION.exe" \
+            --dir "$assets"
+          echo "VT_ASSETS_DIR=$assets" >> "$GITHUB_ENV"
+
+      - name: Describe artifacts for the scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          entries="[]"
+          for extension in jar exe; do
+            file="$VT_ASSETS_DIR/HMCL-CE-$RELEASE_VERSION.$extension"
+            test -s "$file"
+            name="HMCL-CE-$RELEASE_VERSION.$extension"
+            sha256="$(sha256sum "$file" | cut -d' ' -f1)"
+            size="$(stat -c %s "$file")"
+            entries="$(jq --arg name "$name" --arg sha "$sha256" --arg path "$file" \
+              --argjson size "$size" \
+              '. + [{name: $name, sha256: $sha, path: $path, size: $size}]' <<<"$entries")"
+          done
+          printf 'VT_ARTIFACTS=%s\n' "$entries" >> "$GITHUB_ENV"
+          jq . <<<"$entries"
+
+      - name: Scan
+        uses: actions/github-script@373c709c69115d41ff229c7e5df9f8788daa9553 # v9
+        with:
+          script: |
+            const script = require("./.github/scripts/virustotal-scan.js");
+            await script({ github, context, core });
