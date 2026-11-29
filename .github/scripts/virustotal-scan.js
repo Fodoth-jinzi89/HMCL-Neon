@@ -17,6 +17,7 @@ const API = "https://www.virustotal.com/api/v3";
 const UPLOAD_LIMIT = 32 * 1024 * 1024;
 const POLL_ATTEMPTS = 20;
 const POLL_DELAY_MS = 15000;
+const REPORT_ATTEMPTS = 10;
 
 // Reference points for the verdict column. Without them the raw count is meaningless: jar artifacts
 // structurally score higher than exes, and the upstream build hits the same heuristic families.
@@ -93,6 +94,9 @@ async function lookup(apikey, sha256) {
 }
 
 /// Uploads a file for analysis and polls until the analysis reports a verdict.
+///
+/// The analysis completing does not mean the file report is readable yet: `last_analysis_results`
+/// is still being written at that point, so the caller needs a lookup that retries.
 async function upload(apikey, name, buffer) {
     const form = new FormData();
     form.append("file", new Blob([buffer]), name);
@@ -111,13 +115,27 @@ async function upload(apikey, name, buffer) {
         const analysis = await call(apikey, `/analyses/${analysisId}`);
         const status = analysis?.data?.attributes?.status;
         if (status === "completed") {
-            const fileId = analysis.data.meta?.file_info?.sha256 ?? analysis.data.attributes?.sha256;
-            return fileId ? lookup(apikey, fileId) : null;
+            return;
         }
         console.log(`  status: ${status}`);
     }
 
     throw new Error(`Analysis of ${name} did not complete in time`);
+}
+
+/// Fetches a report, retrying while VirusTotal finishes writing the analysis results.
+///
+/// Right after an analysis completes the file can still answer 404 or carry an empty engine set.
+async function pollReport(apikey, sha256) {
+    for (let attempt = 0; attempt < REPORT_ATTEMPTS; attempt++) {
+        const report = await lookup(apikey, sha256);
+        if (report != null && Object.keys(report.last_analysis_results ?? {}).length > 0) {
+            return report;
+        }
+        console.log(`  report not ready yet (attempt ${attempt + 1}/${REPORT_ATTEMPTS})`);
+        await sleep(POLL_DELAY_MS);
+    }
+    return null;
 }
 
 /// Summarises a report into the numbers that matter for a release gate.
@@ -167,11 +185,17 @@ module.exports = async ({ core }) => {
         }
 
         let report = await lookup(apikey, sha256);
-        if (report == null) {
-            console.log("  not seen before; uploading");
-            report = await upload(apikey, name, require("fs").readFileSync(path));
-        } else {
+        if (report != null && Object.keys(report.last_analysis_results ?? {}).length > 0) {
             console.log("  already analysed; reusing the stored report");
+        } else {
+            // Either unseen, or submitted while the previous run was still being written.
+            if (report == null) {
+                console.log("  not seen before; uploading");
+                await upload(apikey, name, require("fs").readFileSync(path));
+            } else {
+                console.log("  analysis in progress; waiting for the stored report");
+            }
+            report = await pollReport(apikey, sha256);
         }
 
         if (report == null) {
