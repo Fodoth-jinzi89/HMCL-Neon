@@ -109,6 +109,11 @@ public class InstallerItem extends Control {
         return id;
     }
 
+    private boolean supportsForceManage() {
+        LibraryAnalyzer.LibraryType type = LibraryAnalyzer.LibraryType.fromPatchId(id);
+        return type != null && type != MINECRAFT;
+    }
+
     public ObjectProperty<InstalledState> versionProperty() {
         return versionProperty;
     }
@@ -360,7 +365,8 @@ public class InstallerItem extends Control {
             } else {
                 removeButton.visibleProperty().bind(Bindings.createBooleanBinding(() -> {
                     State state = control.resolvedStateProperty.get();
-                    return state instanceof InstalledState installedState && !installedState.external;
+                    return state instanceof InstalledState installedState
+                            && (!installedState.external || control.supportsForceManage());
                 }, control.resolvedStateProperty));
             }
             removeButton.managedProperty().bind(removeButton.visibleProperty());
@@ -388,8 +394,8 @@ public class InstallerItem extends Control {
                 if (state instanceof InstallableState) {
                     return true;
                 }
-                if (state instanceof InstalledState) {
-                    return !((InstalledState) state).external;
+                if (state instanceof InstalledState installedState) {
+                    return !installedState.external || control.supportsForceManage();
                 }
 
                 return false;

@@ -30,6 +30,7 @@ import org.jackhuang.hmcl.task.Task;
 import org.jackhuang.hmcl.task.TaskExecutor;
 import org.jackhuang.hmcl.task.TaskListener;
 import org.jackhuang.hmcl.ui.*;
+import org.jackhuang.hmcl.ui.construct.MessageDialogPane;
 import org.jackhuang.hmcl.ui.download.UpdateInstallerWizardProvider;
 import org.jackhuang.hmcl.util.TaskCancellationAction;
 import org.jackhuang.hmcl.util.io.FileUtils;
@@ -88,11 +89,12 @@ public class InstallerListPage extends ListPageBase<InstallerItem> implements Ga
                 }
 
                 String libraryVersion = analyzer.getVersion(libraryId).orElse(null);
+                boolean external = analyzer.getLibraryStatus(libraryId) != LibraryAnalyzer.LibraryMark.LibraryStatus.CLEAR;
 
                 if (libraryVersion != null) {
                     item.versionProperty().set(new InstallerItem.InstalledState(
                             libraryVersion,
-                            analyzer.getLibraryStatus(libraryId) != LibraryAnalyzer.LibraryMark.LibraryStatus.CLEAR,
+                            external,
                             false
                     ));
                 } else {
@@ -103,11 +105,18 @@ public class InstallerListPage extends ListPageBase<InstallerItem> implements Ga
                     Controllers.getDecorator().startWizard(new UpdateInstallerWizardProvider(repository, gameVersion, manifest, libraryId, libraryVersion));
                 });
 
-                item.setOnRemove(() -> repository.getDependency().removeLibraryAsync(manifest, libraryId)
-                        .thenComposeAsync(repository::saveAsync)
-                        .withComposeAsync(repository.refreshAsync())
-                        .withRunAsync(Schedulers.javafx(), () -> loadInstance(this.repository, this.instanceId))
-                        .start());
+                item.setOnRemove(() -> {
+                    if (external) {
+                        Controllers.confirm(
+                                i18n("install.installer.force_remove.confirm", i18n("install.installer." + libraryId)),
+                                i18n("install.installer.force_remove"),
+                                MessageDialogPane.MessageType.WARNING,
+                                () -> removeLibrary(libraryId, true),
+                                null);
+                    } else {
+                        removeLibrary(libraryId, false);
+                    }
+                });
 
                 itemsProperty().add(item);
             }
@@ -125,15 +134,35 @@ public class InstallerListPage extends ListPageBase<InstallerItem> implements Ga
 
                 InstallerItem installerItem = new InstallerItem(libraryId, InstallerItem.Style.LIST_ITEM);
                 installerItem.versionProperty().set(new InstallerItem.InstalledState(libraryVersion, false, false));
-                installerItem.setOnRemove(() -> repository.getDependency().removeLibraryAsync(manifest, libraryId)
-                        .thenComposeAsync(repository::saveAsync)
-                        .withComposeAsync(repository.refreshAsync())
-                        .withRunAsync(Schedulers.javafx(), () -> loadInstance(this.repository, this.instanceId))
-                        .start());
+                installerItem.setOnRemove(() -> removeLibrary(libraryId, false));
 
                 itemsProperty().add(installerItem);
             }
         }, Platform::runLater);
+    }
+
+    private void removeLibrary(String libraryId, boolean force) {
+        Task<?> task = repository.getDependency().removeLibraryAsync(manifest, libraryId)
+                .thenComposeAsync(repository::saveAsync)
+                .withComposeAsync(repository.refreshAsync())
+                .withRunAsync(Schedulers.javafx(), () -> loadInstance(this.repository, this.instanceId));
+        if (!force) {
+            task.start();
+            return;
+        }
+
+        TaskExecutor executor = task.executor(new TaskListener() {
+            @Override
+            public void onStop(boolean success, TaskExecutor executor) {
+                runInFX(() -> {
+                    if (!success && executor.getException() != null) {
+                        UpdateInstallerWizardProvider.alertFailureMessage(executor.getException(), null);
+                    }
+                });
+            }
+        });
+        Controllers.taskDialog(executor, i18n("install.installer.force_remove"), TaskCancellationAction.NO_CANCEL);
+        executor.start();
     }
 
     public void installOffline() {

@@ -21,15 +21,20 @@ import org.jackhuang.hmcl.download.cleanroom.CleanroomInstallTask;
 import org.jackhuang.hmcl.download.forge.ForgeInstallTask;
 import org.jackhuang.hmcl.download.game.GameAssetDownloadTask;
 import org.jackhuang.hmcl.download.game.GameDownloadTask;
+import org.jackhuang.hmcl.download.game.GameInstanceJsonDownloadTask;
 import org.jackhuang.hmcl.download.game.GameLibrariesTask;
 import org.jackhuang.hmcl.download.neoforge.NeoForgeInstallTask;
 import org.jackhuang.hmcl.download.optifine.OptiFineInstallTask;
 import org.jackhuang.hmcl.game.Artifact;
 import org.jackhuang.hmcl.game.DefaultGameRepository;
+import org.jackhuang.hmcl.game.GameInstanceID;
 import org.jackhuang.hmcl.game.GameInstanceManifest;
+import org.jackhuang.hmcl.game.GameInstancePatch;
 import org.jackhuang.hmcl.game.Library;
 import org.jackhuang.hmcl.task.Task;
+import org.jackhuang.hmcl.util.gson.JsonUtils;
 import org.jackhuang.hmcl.util.io.FileUtils;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -209,6 +214,9 @@ public class DefaultDependencyManager extends AbstractDependencyManager {
      * Remove installed library.
      * Will try to remove libraries and patches.
      *
+     * <p>If the library was installed by an external process (no matching patch exists),
+     * this forcibly resets the instance to a clean vanilla manifest and removes the external library.
+     *
      * @param manifest not resolved instance manifest
      * @param libraryId forge/liteloader/optifine/fabric
      * @return task to remove the specified library
@@ -217,11 +225,110 @@ public class DefaultDependencyManager extends AbstractDependencyManager {
         // MaintainTask requires version that does not inherits from any version.
         // If we want to remove a library in dependent version, we should keep the dependents not changed
         // So resolving this game version to preserve all information in this version.json is necessary.
-        return Task.supplyAsync(() -> {
-            GameInstanceManifest independentVersion = repository.resolve(manifest).standaloneManifest();
-            String gameVersion = repository.getGameVersion(independentVersion).orElse(null);
-            return LibraryAnalyzer.analyze(independentVersion, gameVersion).removeLibrary(libraryId).build();
-        });
+        return Task.supplyAsync(() -> repository.resolve(manifest))
+                .thenComposeAsync(resolved -> {
+                    GameInstanceManifest independentVersion = resolved.standaloneManifest();
+                    String gameVersion = repository.getGameVersion(independentVersion).orElse(null);
+                    LibraryAnalyzer analyzer = LibraryAnalyzer.analyze(resolved, gameVersion);
+
+                    if (requiresForceReset(analyzer, libraryId)) {
+                        return forceRemoveExternalLibraryAsync(resolved, gameVersion, libraryId);
+                    }
+
+                    return Task.completed(LibraryAnalyzer.analyze(independentVersion, gameVersion)
+                            .removeLibrary(libraryId).build());
+                });
+    }
+
+    /**
+     * Returns whether the specified library exists without a managed patch and must be force-reset.
+     */
+    private static boolean requiresForceReset(LibraryAnalyzer analyzer, String libraryId) {
+        return analyzer.has(libraryId)
+                && analyzer.getLibraryStatus(libraryId) != LibraryAnalyzer.LibraryMark.LibraryStatus.CLEAR
+                && LibraryAnalyzer.LibraryType.fromPatchId(libraryId) != null
+                && !LibraryAnalyzer.LibraryType.MINECRAFT.getPatchId().equals(libraryId);
+    }
+
+    /**
+     * Forcibly removes an externally installed library by resetting the instance to a vanilla manifest.
+     */
+    private Task<GameInstanceManifest> forceRemoveExternalLibraryAsync(
+            GameInstanceManifest.Resolved resolved,
+            @Nullable String gameVersion,
+            String libraryId) throws IOException {
+        if (gameVersion == null) {
+            throw new IOException("Cannot determine Minecraft version of instance " + resolved.standaloneManifest().id());
+        }
+
+        GameInstanceManifest standalone = resolved.standaloneManifest();
+        GameInstancePatch localGamePatch = findLocalGamePatch(standalone, gameVersion);
+        if (localGamePatch != null) {
+            return Task.completed(resetManifest(standalone, libraryId, localGamePatch));
+        }
+
+        return new GameInstanceJsonDownloadTask(gameVersion, this)
+                .thenApplyAsync(json -> {
+                    GameInstanceManifest vanilla = JsonUtils.fromNonNullJson(json, GameInstanceManifest.class);
+                    GameInstancePatch gamePatch = GameInstancePatch.fromManifest(
+                            vanilla,
+                            LibraryAnalyzer.LibraryType.MINECRAFT.getPatchId(),
+                            gameVersion,
+                            GameInstancePatch.PRIORITY_MC).withJar(null);
+                    return resetManifest(standalone, libraryId, gamePatch);
+                });
+    }
+
+    /**
+     * Finds a managed vanilla game patch for the specified Minecraft version locally.
+     */
+    private @Nullable GameInstancePatch findLocalGamePatch(GameInstanceManifest manifest, String gameVersion) {
+        String gamePatchId = LibraryAnalyzer.LibraryType.MINECRAFT.getPatchId();
+
+        for (GameInstancePatch patch : manifest.getPatches()) {
+            if (!patch.isHidden() && gamePatchId.equals(patch.id()) && gameVersion.equals(patch.version())) {
+                return patch.withPriority(GameInstancePatch.PRIORITY_MC);
+            }
+        }
+
+        for (GameInstanceManifest other : repository.getInstanceManifests()) {
+            if (other.id().equals(manifest.id())) {
+                continue;
+            }
+            for (GameInstancePatch patch : other.getPatches()) {
+                if (!patch.isHidden() && gamePatchId.equals(patch.id()) && gameVersion.equals(patch.version())) {
+                    return patch.withPriority(GameInstancePatch.PRIORITY_MC);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Rebuilds a standalone manifest as a managed instance with the given vanilla game patch,
+     * dropping external root-level data and hidden resolved patches.
+     */
+    private static GameInstanceManifest resetManifest(
+            GameInstanceManifest manifest,
+            String libraryId,
+            GameInstancePatch gamePatch) {
+        String gamePatchId = LibraryAnalyzer.LibraryType.MINECRAFT.getPatchId();
+        GameInstanceManifest rebuilt = new GameInstanceManifest(manifest.id()).addPatch(gamePatch);
+
+        for (GameInstancePatch patch : manifest.getPatches()) {
+            String patchId = patch.id();
+            if (patch.isHidden() || patchId == null || gamePatchId.equals(patchId) || libraryId.equals(patchId)) {
+                continue;
+            }
+            rebuilt = rebuilt.addPatch(patch);
+        }
+
+        GameInstanceID jar = manifest.jar();
+        if (jar != null && !jar.equals(manifest.id())) {
+            rebuilt = rebuilt.withJar(jar);
+        }
+        return rebuilt;
     }
 
 }
